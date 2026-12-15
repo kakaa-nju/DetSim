@@ -193,7 +193,7 @@ static CommandEntry cmd_table[] = {
     {"batch", "Read command list from file", cmd_batch},
     {"p", "Calculate expression", cmd_p},
     {"x", "Examine memory: x/[count][format][size] <addr> (formats: x,d,u,o,t,c,s; sizes: b,h,w,g)", cmd_x},
-    {"bt", "Print backtrace with arguments", cmd_bt},
+    {"bt", "Print backtrace with arguments [thread slot]", cmd_bt},
     {"frame", "Select stack frame", cmd_frame},
     {"locals", "Show local variables in current frame", cmd_locals},
     {"ls", "List files in current node's filesystem", cmd_ls},
@@ -740,8 +740,27 @@ int cmd_p(char *args) {
 }
 
 int cmd_bt(char *args) {
-    (void)args;
-    int pid = ptmc_state.pids[ptmc_state.cursor];
+    int tracee = ptmc_state.cursor;
+    if (tracee < 0 || tracee >= NP) {
+        detsim::ui::ui_printf("No process selected\n");
+        return 0;
+    }
+    int pid = ptmc_state.pids[tracee];
+    if (args != NULL && *args != '\0') {
+        /* bt [slot]: unwind the selected *thread*, not just the main task.
+         * A warm-start boundary is often reached by a worker thread; without
+         * this the stack of the wrong task would be compared. */
+        const char *end = nullptr;
+        long slot = std::strtol(args, const_cast<char **>(&end), 10);
+        const auto &threads = ptmc_state.running_state.child[tracee].threads;
+        if (end == args || *end != '\0' || slot < 0 || slot >= (long)threads.size()) {
+            detsim::ui::ui_printf("Invalid thread index %s (must be 0-%zu)\n",
+                                  args, threads.empty() ? 0 : threads.size() - 1);
+            return 0;
+        }
+        if (threads[slot].physical_tid > 0)
+            pid = threads[slot].physical_tid;
+    }
     dwarf_print_stack_trace(pid);
     return 0;
 }
