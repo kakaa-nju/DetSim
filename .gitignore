@@ -23,6 +23,7 @@
 
 # Source directories
 !src/
+!src/segv_handler.hpp
 !src/core/
 !src/core/*
 !src/subsys/
