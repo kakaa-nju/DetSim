@@ -27,6 +27,10 @@
 #include <libgen.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/sysmacros.h>
+#include <linux/stat.h>
 #include <time.h>
 
 static timespec modeled_fs_time()
@@ -771,6 +775,81 @@ ssize_t FileSystemState::do_write(int fd, const void *buf, size_t count)
   return count;
 }
 
+ssize_t FileSystemState::do_pread(int fd, void *buf, size_t count, int64_t offset)
+{
+  if (offset < 0) return -EINVAL;
+  auto it = open_files.find(fd);
+  if (it == open_files.end() || !fd_manager_ || !fd_manager_->is_allocated(fd))
+    return -EBADF;
+  VFSNode &node = filesystem.at(it->second.path);
+  if (S_ISDIR(node.metadata.st_mode)) return -EISDIR;
+  if ((fd_manager_->get_status_flags(fd) & O_ACCMODE) == O_WRONLY)
+    return -EBADF;
+  if (count == 0) return 0;
+  const uint64_t position = static_cast<uint64_t>(offset);
+  if (position >= node.content.size()) return 0;
+  const size_t bytes_to_read =
+      std::min(count, node.content.size() - static_cast<size_t>(position));
+  if (bytes_to_read) memcpy(buf, node.content.data() + position, bytes_to_read);
+  return static_cast<ssize_t>(bytes_to_read);
+}
+
+ssize_t FileSystemState::do_pwrite(int fd, const void *buf, size_t count, int64_t offset)
+{
+  if (offset < 0) return -EINVAL;
+  auto it = open_files.find(fd);
+  if (it == open_files.end() || !fd_manager_ || !fd_manager_->is_allocated(fd))
+    return -EBADF;
+  OpenFileDescription &ofd = it->second;
+  VFSNode &node = filesystem.at(ofd.path);
+  if (!S_ISREG(node.metadata.st_mode)) return -EINVAL;
+  if ((fd_manager_->get_status_flags(fd) & O_ACCMODE) == O_RDONLY)
+    return -EBADF;
+  if (count == 0) return 0;
+  require_unmapped_file(ofd.path);
+  // Linux honors O_APPEND for pwrite(2) on this ABI; preserve that behavior
+  // rather than silently turning an append-only stream into a random write.
+  uint64_t write_offset = static_cast<uint64_t>(offset);
+  if (fd_manager_->get_status_flags(fd) & O_APPEND)
+    write_offset = node.content.size();
+  if (count > static_cast<size_t>(std::numeric_limits<off_t>::max() - write_offset))
+    return -EFBIG;
+  node.content.write(static_cast<size_t>(write_offset), buf, count);
+  node.metadata.st_size = node.content.size();
+  node.metadata.st_mtim = modeled_fs_time();
+  return static_cast<ssize_t>(count);
+}
+
+int FileSystemState::do_fallocate(int fd, int mode, int64_t offset, int64_t length)
+{
+  if (offset < 0 || length <= 0) return -EINVAL;
+  const int supported_modes = FALLOC_FL_KEEP_SIZE;
+  if (mode & ~supported_modes) return -EOPNOTSUPP;
+  auto it = open_files.find(fd);
+  if (it == open_files.end() || !fd_manager_ || !fd_manager_->is_allocated(fd))
+    return -EBADF;
+  if (fd_manager_->get_fd_type(fd) != FdType::FILE) return -ENODEV;
+  OpenFileDescription &ofd = it->second;
+  VFSNode &node = filesystem.at(ofd.path);
+  if (!S_ISREG(node.metadata.st_mode)) return -ENODEV;
+  if ((fd_manager_->get_status_flags(fd) & O_ACCMODE) == O_RDONLY)
+    return -EBADF;
+  require_unmapped_file(ofd.path);
+  const uint64_t end = static_cast<uint64_t>(offset) + static_cast<uint64_t>(length);
+  if (end > static_cast<uint64_t>(std::numeric_limits<off_t>::max()))
+    return -EFBIG;
+  if (mode & FALLOC_FL_KEEP_SIZE) return 0; // no block allocation in the VFS
+  if (static_cast<size_t>(end) > node.content.size()) {
+    const size_t growth = static_cast<size_t>(end) - node.content.size();
+    if (growth > maximum_dense_growth)
+      throw std::runtime_error("Virtual fallocate exceeds single-operation dense growth bound");
+    node.content.resize(static_cast<size_t>(end));
+  }
+  node.metadata.st_size = node.content.size();
+  node.metadata.st_mtim = modeled_fs_time();
+  return 0;
+}
+
 int FileSystemState::do_ftruncate(int fd, int64_t length)
 {
   // Linux checks signed length before looking up even an invalid descriptor.
@@ -795,11 +874,24 @@ int FileSystemState::do_ftruncate(int fd, int64_t length)
 int FileSystemState::do_close(int fd)
 {
   if (!fd_manager_ || !fd_manager_->is_allocated(fd) ||
-      open_files.erase(fd) == 0)
+      open_files.find(fd) == open_files.end())
   {
     return -EBADF;
   }
+  const std::string path = open_files.at(fd).path;
+  open_files.erase(fd);
   release_fd(fd);
+  // Anonymous memfds have no namespace entry from which they can be unlinked;
+  // drop the hidden inode once its last open description is closed.
+  if (!path.empty() && path[0] == '\0' &&
+      path.rfind(std::string("\0memfd:", 7), 0) == 0) {
+    bool still_open = false;
+    for (const auto &[other_fd, description] : open_files) {
+      (void)other_fd;
+      if (description.path == path) { still_open = true; break; }
+    }
+    if (!still_open) filesystem.erase(path);
+  }
   return 0;
 }
 
@@ -1006,6 +1098,105 @@ int FileSystemState::do_renameat2(int olddirfd, const std::string& oldname,
   return 0;
 }
 
+int FileSystemState::do_mkdirat(int dirfd, const std::string& input, mode_t mode)
+{
+  NamespaceLeaf leaf;
+  const int error = resolve_namespace_leaf(dirfd, input, leaf);
+  if (error) return error;
+  if (leaf.kind != NamespaceLeaf::Kind::Normal) return -EEXIST;
+  if (leaf.name.size() > NAME_MAX) return -ENAMETOOLONG;
+  if (filesystem.contains(leaf.path)) return -EEXIST;
+  auto parent = filesystem.find(leaf.parent);
+  if (parent == filesystem.end()) return -ENOENT;
+  if (!S_ISDIR(parent->second.metadata.st_mode)) return -ENOTDIR;
+  VFSNode node;
+  node.metadata.st_mode = S_IFDIR | ((mode & 07777) & ~creation_mask_);
+  const auto timestamp = modeled_fs_time();
+  node.metadata.st_mtim = timestamp;
+#ifdef FSSTATE_DETAILED_METADATA
+  node.metadata.st_nlink = 2;
+  node.metadata.st_atime = node.metadata.st_ctime = timestamp.tv_sec;
+#endif
+  filesystem.emplace(leaf.path, std::move(node));
+  parent->second.metadata.st_mtim = timestamp;
+#ifdef FSSTATE_DETAILED_METADATA
+  ++parent->second.metadata.st_nlink;
+#endif
+  return 0;
+}
+
+int FileSystemState::do_rmdir(int dirfd, const std::string& input)
+{
+  NamespaceLeaf leaf;
+  const int error = resolve_namespace_leaf(dirfd, input, leaf);
+  if (error) return error;
+  if (leaf.kind != NamespaceLeaf::Kind::Normal) return -EINVAL;
+  if (leaf.name.size() > NAME_MAX) return -ENAMETOOLONG;
+  if (!leaf.trailing_slash && leaf.name == "/") return -EBUSY;
+  auto node = filesystem.find(leaf.path);
+  if (node == filesystem.end()) return -ENOENT;
+  if (!S_ISDIR(node->second.metadata.st_mode)) return -ENOTDIR;
+  if (leaf.path == "/" || cwd == leaf.path ||
+      cwd.rfind(leaf.path + "/", 0) == 0)
+    return -EBUSY;
+  const std::string prefix = leaf.path + "/";
+  if (!filesystem.empty()) {
+    auto next = filesystem.lower_bound(prefix);
+    if (next != filesystem.end() && next->first.rfind(prefix, 0) == 0)
+      return -ENOTEMPTY;
+  }
+  require_namespace_mutable(leaf.path);
+  validate_inode_state();
+  auto parent = filesystem.find(leaf.parent);
+  if (parent == filesystem.end() || !S_ISDIR(parent->second.metadata.st_mode))
+    throw std::runtime_error("Directory removal has no directory parent");
+  const auto timestamp = modeled_fs_time();
+  filesystem.erase(node);
+  parent->second.metadata.st_mtim = timestamp;
+#ifdef FSSTATE_DETAILED_METADATA
+  if (parent->second.metadata.st_nlink > 2) --parent->second.metadata.st_nlink;
+#endif
+  return 0;
+}
+
+int FileSystemState::do_memfd_create(const std::string& name, unsigned int flags)
+{
+  (void)name; // The name is diagnostic only; the inode stays unnameable.
+  constexpr unsigned int supported = MFD_CLOEXEC | MFD_ALLOW_SEALING;
+  if (flags & ~supported) return -EINVAL;
+  if (!fd_manager_) return -EMFILE;
+  if (next_inode_ >= guest_inode_limit)
+    throw std::runtime_error("Virtual guest inode domain exhausted");
+  const int candidate = fd_manager_->get_next_fd();
+  if (candidate < 0) return -EMFILE;
+  if (open_files.contains(candidate))
+    throw std::runtime_error("Free descriptor still has a virtual file description");
+  std::string path(1, '\0');
+  path += "memfd:" + std::to_string(next_inode_);
+  if (filesystem.contains(path))
+    throw std::runtime_error("Anonymous memfd inode path collision");
+  VFSNode node;
+  node.metadata.st_mode = S_IFREG | 0600;
+  node.metadata.st_ino = next_inode_;
+  const auto timestamp = modeled_fs_time();
+  node.metadata.st_mtim = timestamp;
+#ifdef FSSTATE_DETAILED_METADATA
+  node.metadata.st_nlink = 1;
+  node.metadata.st_atime = node.metadata.st_ctime = timestamp.tv_sec;
+#endif
+  const int fd = allocate_fd(FdType::FILE, O_RDWR,
+      (flags & MFD_CLOEXEC) ? FD_CLOEXEC : 0);
+  if (fd < 0) return fd;
+  if (fd != candidate) {
+    release_fd(fd);
+    throw std::runtime_error("Virtual descriptor allocation changed during memfd_create");
+  }
+  filesystem.emplace(path, std::move(node));
+  ++next_inode_;
+  open_files.emplace(fd, OpenFileDescription{std::move(path), 0});
+  return fd;
+}
+
 static void copy_vfs_stat(const VFSNode& node, uint64_t inode, struct stat* statbuf)
 {
 #ifdef FSSTATE_DETAILED_METADATA
@@ -1018,6 +1209,62 @@ static void copy_vfs_stat(const VFSNode& node, uint64_t inode, struct stat* stat
   statbuf->st_mtim = node.metadata.st_mtim;
 #endif
   statbuf->st_ino = inode;
+}
+
+static void copy_vfs_statx(const VFSNode& node, uint64_t inode, struct statx* out)
+{
+  struct stat st{};
+  copy_vfs_stat(node, inode, &st);
+  std::memset(out, 0, sizeof(*out));
+  out->stx_mask = STATX_BASIC_STATS & ~STATX_BTIME;
+  out->stx_blksize = static_cast<__u32>(st.st_blksize > 0 ? st.st_blksize : 4096);
+  out->stx_nlink = static_cast<__u32>(st.st_nlink);
+  out->stx_uid = static_cast<__u32>(st.st_uid);
+  out->stx_gid = static_cast<__u32>(st.st_gid);
+  out->stx_mode = static_cast<__u16>(st.st_mode);
+  out->stx_ino = static_cast<__u64>(inode);
+  out->stx_size = static_cast<__u64>(st.st_size);
+  out->stx_blocks = static_cast<__u64>(st.st_blocks);
+  out->stx_atime.tv_sec = static_cast<__s64>(st.st_atim.tv_sec);
+  out->stx_atime.tv_nsec = static_cast<__u32>(st.st_atim.tv_nsec);
+  out->stx_mtime.tv_sec = static_cast<__s64>(st.st_mtim.tv_sec);
+  out->stx_mtime.tv_nsec = static_cast<__u32>(st.st_mtim.tv_nsec);
+  out->stx_ctime.tv_sec = static_cast<__s64>(st.st_ctim.tv_sec);
+  out->stx_ctime.tv_nsec = static_cast<__u32>(st.st_ctim.tv_nsec);
+  out->stx_dev_major = major(st.st_dev);
+  out->stx_dev_minor = minor(st.st_dev);
+  out->stx_rdev_major = major(st.st_rdev);
+  out->stx_rdev_minor = minor(st.st_rdev);
+}
+
+int FileSystemState::do_statx(int dirfd, const std::string& input, int flags,
+                              unsigned int mask, struct statx* statxbuf)
+{
+  (void)mask;
+  if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT))
+    return -EINVAL;
+  if (!statxbuf) return -EFAULT;
+  const bool empty_path = input.empty();
+  if (empty_path) {
+    if (!(flags & AT_EMPTY_PATH)) return -ENOENT;
+    if (dirfd == AT_FDCWD) return -ENOENT;
+    auto opened = open_files.find(dirfd);
+    if (opened == open_files.end()) return -EBADF;
+    const std::string& path = opened->second.path;
+    auto node = filesystem.find(path);
+    if (node == filesystem.end())
+      throw std::runtime_error("Open statx descriptor has no captured payload");
+    copy_vfs_statx(node->second, vfs_inodes(filesystem).at(path), statxbuf);
+    return 0;
+  }
+  std::string checked;
+  const int error = resolve_path_checked(dirfd, input, checked,
+                                         !(flags & AT_SYMLINK_NOFOLLOW));
+  if (error) return error;
+  auto node = filesystem.find(checked);
+  if (node == filesystem.end()) return -ENOENT;
+  copy_vfs_statx(node->second, vfs_inodes(filesystem).at(checked), statxbuf);
+  return 0;
 }
 
 int FileSystemState::do_stat(const std::string &path, struct stat *statbuf, bool follow)
@@ -1240,6 +1487,59 @@ long emu_vfs_openat(int dirfd, const char *path_ptr, int flags, mode_t mode)
 long emu_vfs_lseek(int fd, off_t offset, int whence)
 {
   return ptmc_state.fs_states[ptmc_state.cursor].do_lseek(fd, offset, whence);
+}
+
+long emu_vfs_statx(int dirfd, const char* pointer, int flags,
+                   unsigned int mask, struct statx* statxbuf)
+{
+  std::string path;
+  const long copied = read_guest_string(pointer, path);
+  if (copied) return copied;
+  return ptmc_state.fs_states[ptmc_state.cursor].do_statx(
+      dirfd, path, flags, mask, statxbuf);
+}
+
+long emu_vfs_mkdirat(int dirfd, const char* pointer, mode_t mode)
+{
+  std::string path;
+  const long copied = read_guest_string(pointer, path);
+  if (copied) return copied;
+  return ptmc_state.fs_states[ptmc_state.cursor].do_mkdirat(dirfd, path, mode);
+}
+
+long emu_vfs_rmdir(int dirfd, const char* pointer)
+{
+  std::string path;
+  const long copied = read_guest_string(pointer, path);
+  if (copied) return copied;
+  return ptmc_state.fs_states[ptmc_state.cursor].do_rmdir(dirfd, path);
+}
+
+long emu_memfd_create(const char* pointer, unsigned int flags)
+{
+  std::string name;
+  const long copied = read_guest_string(pointer, name);
+  if (copied) return copied;
+  return ptmc_state.fs_states[ptmc_state.cursor].do_memfd_create(name, flags);
+}
+
+long emu_flock(int fd, int operation)
+{
+  auto& fs = ptmc_state.fs_states[ptmc_state.cursor];
+  auto manager = ptmc_state.fd_managers[ptmc_state.cursor];
+  if (!manager || !manager->is_allocated(fd)) return -EBADF;
+  if (fs.open_files.find(fd) == fs.open_files.end()) return -EBADF;
+  const int allowed = LOCK_SH | LOCK_EX | LOCK_NB | LOCK_UN;
+  if (operation & ~allowed) return -EINVAL;
+  const int kind = operation & ~(LOCK_NB | LOCK_UN);
+  if ((operation & LOCK_UN) && (operation & (LOCK_SH | LOCK_EX | LOCK_NB)))
+    return -EINVAL;
+  if (!(operation & LOCK_UN) && kind != LOCK_SH && kind != LOCK_EX)
+    return -EINVAL;
+  // DetSim virtualizes a separate filesystem per tracee. There is no other
+  // process sharing this inode namespace, so an advisory lock needs no waiters;
+  // accepting it is the single-owner semantics needed by dqlite's dir lock.
+  return 0;
 }
 
 long emu_vfs_stat(const char* path,struct stat* destination)

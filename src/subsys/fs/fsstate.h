@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <sys/stat.h>
+#include <linux/stat.h>
 #include <vector>
 
 /* --- Forward declarations for guest memory operations --- */
@@ -27,10 +28,16 @@ long emu_vfs_lseek(int fd, off_t offset, int whence);
 long emu_vfs_getdents64(int fd, void* buffer, unsigned int count);
 long emu_vfs_stat(const char *path, struct stat *statbuf);
 long emu_vfs_statat(int dirfd, const char* path, struct stat* statbuf, int flags);
+long emu_vfs_statx(int dirfd, const char* path, int flags,
+                   unsigned int mask, struct statx* statxbuf);
 long emu_vfs_accessat(int dirfd, const char* path, int mode, int flags);
 long emu_vfs_readlinkat(int dirfd, const char* path, char* buffer, size_t size);
 long emu_getcwd(char* destination, size_t size);
 long emu_chdir(const char *path);
+long emu_vfs_mkdirat(int dirfd, const char* path, mode_t mode);
+long emu_vfs_rmdir(int dirfd, const char* path);
+long emu_memfd_create(const char* name, unsigned int flags);
+long emu_flock(int fd, int operation);
 long emu_pipe(int pipefd[2], int flags);
 long emu_pipe2(int pipefd[2], int flags);
 
@@ -190,7 +197,13 @@ class FileSystemState
   int do_openat(int dirfd, const std::string &path, int flags, mode_t mode);
   ssize_t do_read(int fd, void *buf, size_t count);
   ssize_t do_write(int fd, const void *buf, size_t count);
+  ssize_t do_pread(int fd, void *buf, size_t count, int64_t offset);
+  ssize_t do_pwrite(int fd, const void *buf, size_t count, int64_t offset);
+  int do_fallocate(int fd, int mode, int64_t offset, int64_t length);
   int do_ftruncate(int fd, int64_t length);
+  int do_mkdirat(int dirfd, const std::string& path, mode_t mode);
+  int do_rmdir(int dirfd, const std::string& path);
+  int do_memfd_create(const std::string& name, unsigned int flags);
   // Implementation staging bound, not a Linux file-size/resource limit.
   static constexpr uint64_t maximum_dense_growth = 64ULL * 1024 * 1024;
   struct NamespaceLeaf {
@@ -205,6 +218,8 @@ class FileSystemState
   int do_close(int fd);
   off_t do_lseek(int fd, off_t offset, int whence);
   int do_stat(const std::string &path, struct stat *statbuf, bool follow = true);
+  int do_statx(int dirfd, const std::string& path, int flags,
+               unsigned int mask, struct statx* statxbuf);
   long do_access(int dirfd, const std::string& path, int mode, int flags);
   long do_readlink(const std::string& path, std::string& target);
   void capture_executable(const std::string& path);

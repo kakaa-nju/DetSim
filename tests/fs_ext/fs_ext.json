@@ -1,0 +1,13 @@
+{
+  "Loglevel": 1,
+  "Nodes": 1,
+  "Tracee": [["./fs_ext", "0"]],
+  "Addr": ["192.168.0.1"],
+  "WorkingDir": "/",
+  "FSMap": [],
+  "Checkpoint": ["write", "pwrite64", "memfd_create"],
+  "RuntimeProfile": {
+    "fixed_layout": true,
+    "startup_syscall": 11
+  }
+}

@@ -9,10 +9,15 @@
 long emu_read(int fd, void* destination, size_t count);
 long emu_write(int fd, const void* source, size_t count);
 long emu_writev(int fd, const struct iovec* guest, size_t raw_count);
+long emu_pread64(int fd, void* destination, size_t count, int64_t offset);
+long emu_pwrite64(int fd, const void* source, size_t count, int64_t offset);
+long emu_pwritev(int fd, const struct iovec* guest, size_t raw_count, int64_t offset);
 long emu_close(int fd);
 long emu_fstat(int fd, struct stat* destination);
 int emu_fcntl(int fd, int command, long argument);
 int emu_ftruncate(int fd, int64_t length);
+int emu_fallocate(int fd, int mode, int64_t offset, int64_t length);
+long emu_fadvise64(int fd, int64_t offset, int64_t length, int advice);
 int emu_fsync(int fd);
 int emu_fdatasync(int fd);
 int emu_ioctl(int fd, unsigned long request, void* argument);

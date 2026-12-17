@@ -219,7 +219,18 @@ int handle(pid_t pid, syscall_info &info) {
         case SYS_read:      return handle_read(pid, info);
         case SYS_write:     return handle_write(pid, info);
         case SYS_writev:    return handle_writev(pid, info);
+        case SYS_pread64:   return handle_pread64(pid, info);
+        case SYS_pwrite64:  return handle_pwrite64(pid, info);
+        case SYS_pwritev:   return handle_pwritev(pid, info);
         case SYS_close:     return handle_close(pid, info);
+        case SYS_fallocate: return handle_fallocate(pid, info);
+        case SYS_fadvise64: return handle_fadvise64(pid, info);
+        case SYS_statx:     return handle_statx(pid, info);
+        case SYS_mkdir:     return handle_mkdir(pid, info);
+        case SYS_mkdirat:   return handle_mkdirat(pid, info);
+        case SYS_rmdir:     return handle_rmdir(pid, info);
+        case SYS_memfd_create: return handle_memfd_create(pid, info);
+        case SYS_flock:     return handle_flock(pid, info);
         case SYS_lseek:     return handle_lseek(pid, info);
         case SYS_stat:      return handle_stat(pid, info);
         case SYS_fstat:     return handle_fstat(pid, info);
@@ -317,6 +328,107 @@ int handle_writev(pid_t pid, syscall_info &info) {
     // This bounded operation never creates an unfinished I/O call.
     tracee_set_rax(pid,result);
     info.rval=result;
+    return CKPT_YES;
+}
+
+int handle_pread64(pid_t pid, syscall_info &info) {
+    const long result = emu_pread64(static_cast<int>(info.args[0]),
+        reinterpret_cast<void*>(info.args[1]), info.args[2],
+        static_cast<int64_t>(info.args[3]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_pwrite64(pid_t pid, syscall_info &info) {
+    const long result = emu_pwrite64(static_cast<int>(info.args[0]),
+        reinterpret_cast<const void*>(info.args[1]), info.args[2],
+        static_cast<int64_t>(info.args[3]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_pwritev(pid_t pid, syscall_info &info) {
+    const long result = emu_pwritev(static_cast<int>(info.args[0]),
+        reinterpret_cast<const iovec*>(info.args[1]), info.args[2],
+        static_cast<int64_t>(info.args[3]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_fallocate(pid_t pid, syscall_info &info) {
+    const long result = emu_fallocate(static_cast<int>(info.args[0]),
+        static_cast<int>(info.args[1]), static_cast<int64_t>(info.args[2]),
+        static_cast<int64_t>(info.args[3]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_fadvise64(pid_t pid, syscall_info &info) {
+    const long result = emu_fadvise64(static_cast<int>(info.args[0]),
+        static_cast<int64_t>(info.args[1]), static_cast<int64_t>(info.args[2]),
+        static_cast<int>(info.args[3]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_statx(pid_t pid, syscall_info &info) {
+    struct statx value{};
+    long result = emu_vfs_statx(static_cast<int>(info.args[0]),
+        reinterpret_cast<const char*>(info.args[1]), static_cast<int>(info.args[2]),
+        static_cast<unsigned int>(info.args[3]), &value);
+    if (result == 0 &&
+        !guest_write_exact(pid, reinterpret_cast<void*>(info.args[4]),
+                           &value, sizeof(value)))
+        result = -EFAULT;
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_mkdir(pid_t pid, syscall_info &info) {
+    const long result = emu_vfs_mkdirat(AT_FDCWD,
+        reinterpret_cast<const char*>(info.args[0]),
+        static_cast<mode_t>(info.args[1]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_mkdirat(pid_t pid, syscall_info &info) {
+    const long result = emu_vfs_mkdirat(static_cast<int>(info.args[0]),
+        reinterpret_cast<const char*>(info.args[1]),
+        static_cast<mode_t>(info.args[2]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_rmdir(pid_t pid, syscall_info &info) {
+    const long result = emu_vfs_rmdir(AT_FDCWD,
+        reinterpret_cast<const char*>(info.args[0]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_memfd_create(pid_t pid, syscall_info &info) {
+    const long result = emu_memfd_create(
+        reinterpret_cast<const char*>(info.args[0]), info.args[1]);
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_flock(pid_t pid, syscall_info &info) {
+    const long result = emu_flock(static_cast<int>(info.args[0]),
+                                  static_cast<int>(info.args[1]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
     return CKPT_YES;
 }
 

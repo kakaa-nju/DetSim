@@ -139,6 +139,7 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
         case SYS_read:
         case SYS_write:
         case SYS_writev:
+        case SYS_pread64: case SYS_pwrite64: case SYS_pwritev:
         case SYS_close:
         case SYS_lseek:
         case SYS_stat:
@@ -148,10 +149,14 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
         case SYS_pipe2:
         case SYS_fcntl:
         case SYS_unlink: case SYS_unlinkat: case SYS_rename: case SYS_renameat: case SYS_renameat2:
+        case SYS_mkdir: case SYS_mkdirat: case SYS_rmdir:
         case SYS_ftruncate:
+        case SYS_fallocate:
+        case SYS_fadvise64:
         case SYS_fsync:
         case SYS_fdatasync:
         case SYS_ioctl:
+        case SYS_statx:
         case SYS_newfstatat:
         case SYS_getcwd:
         case SYS_lstat:
@@ -161,29 +166,29 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
         case SYS_access:
         case SYS_faccessat:
         case SYS_faccessat2:
+        case SYS_memfd_create:
+        case SYS_flock:
             return SyscallRoute(SyscallCategory::EMULATED,
                                SyscallAction::EMULATE,
                                "VFS syscall - emulated");
 
         // These operations must not escape into the host descriptor namespace.
         case SYS_dup: case SYS_dup2: case SYS_dup3:
-        case SYS_readv: case SYS_pread64: case SYS_pwrite64:
-        case SYS_preadv: case SYS_pwritev: case SYS_preadv2: case SYS_pwritev2:
+        case SYS_readv:
+        case SYS_preadv: case SYS_preadv2: case SYS_pwritev2:
         case SYS_sendmsg: case SYS_recvmsg: case SYS_sendmmsg: case SYS_recvmmsg:
         case SYS_socketpair: case SYS_shutdown:
         case SYS_ppoll: case SYS_select:
         case SYS_sendfile: case SYS_splice: case SYS_tee: case SYS_vmsplice: case SYS_copy_file_range:
         case SYS_getdents:
-        case SYS_fchdir: case SYS_flock: case SYS_sync: case SYS_syncfs:
-        case SYS_readahead: case SYS_fadvise64:
+        case SYS_fchdir: case SYS_sync: case SYS_syncfs:
+        case SYS_readahead:
         case SYS_eventfd: case SYS_eventfd2:
         case SYS_timerfd_create: case SYS_timerfd_settime: case SYS_timerfd_gettime:
         case SYS_inotify_init: case SYS_inotify_init1: case SYS_inotify_add_watch: case SYS_inotify_rm_watch:
         case SYS_io_uring_setup: case SYS_io_uring_register: case SYS_io_uring_enter:
         case SYS_close_range:
-        case SYS_memfd_create:
         case SYS_creat: case SYS_openat2: case SYS_truncate:
-        case SYS_mkdir: case SYS_mkdirat: case SYS_rmdir:
         case SYS_link: case SYS_linkat: case SYS_symlink: case SYS_symlinkat:
         case SYS_mknod: case SYS_mknodat:
         case SYS_chmod: case SYS_fchmod: case SYS_fchmodat:
@@ -192,7 +197,6 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
         case SYS_setxattr: case SYS_lsetxattr: case SYS_fsetxattr:
         case SYS_removexattr: case SYS_lremovexattr: case SYS_fremovexattr:
         case SYS_mount: case SYS_umount2: case SYS_pivot_root: case SYS_chroot:
-        case SYS_statx:
         case SYS_getxattr: case SYS_lgetxattr: case SYS_fgetxattr:
         case SYS_listxattr: case SYS_llistxattr: case SYS_flistxattr:
         case SYS_execve: case SYS_execveat:
@@ -225,7 +229,7 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
         // Native queries are stable within the owned tracee. Private-memory
         // effects are included in capture; argument restrictions run on entry.
         case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid:
-        case SYS_brk: case SYS_mprotect: case SYS_munmap: case SYS_madvise:
+        case SYS_brk: case SYS_mprotect: case SYS_munmap: case SYS_mremap: case SYS_madvise:
             return SyscallRoute(SyscallCategory::PASSTHROUGH,
                                SyscallAction::EXECUTE,
                                "Allowed owned-process query or private memory operation");
@@ -325,6 +329,21 @@ bool SyscallDispatcher::on_enter(pid_t pid, int syscall_nr, syscall_info& info)
                     throw std::runtime_error("Only private anonymous MADV_DONTNEED/MADV_NOHUGEPAGE are supported");
                 validate_anonymous_mapping_range(pid, info.args[0], info.args[1]);
             }
+            if (syscall_nr == SYS_mremap) {
+                const uint64_t old_address = info.args[0];
+                const uint64_t old_size = info.args[1];
+                const uint64_t new_size = info.args[2];
+                const int mremap_flags = static_cast<int>(info.args[3]);
+                if (old_size && old_address % 4096 == 0)
+                    validate_anonymous_mapping_range(pid, old_address, old_size);
+                if ((mremap_flags & MREMAP_FIXED) && new_size &&
+                    info.args[4] % 4096 == 0) {
+                    validate_guest_mapping_range(info.args[4], new_size);
+                    if (ptmc_state.fs_states[ptmc_state.cursor].overlaps_virtual_file_mapping(
+                            info.args[4], info.args[4] + ((new_size + 4095) & ~uint64_t(4095))))
+                        throw std::runtime_error("mremap target overlaps a virtual file mapping");
+                }
+            }
             return true;
         default:
             throw std::runtime_error("Invalid syscall action");
@@ -377,6 +396,17 @@ int SyscallDispatcher::on_exit(pid_t pid, syscall_info& info)
         case SYS_read:
         case SYS_write:
         case SYS_writev:
+        case SYS_pread64:
+        case SYS_pwrite64:
+        case SYS_pwritev:
+        case SYS_fallocate:
+        case SYS_fadvise64:
+        case SYS_statx:
+        case SYS_mkdir:
+        case SYS_mkdirat:
+        case SYS_rmdir:
+        case SYS_memfd_create:
+        case SYS_flock:
         case SYS_close:
         case SYS_lseek:
         case SYS_stat:

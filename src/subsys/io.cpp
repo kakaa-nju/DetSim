@@ -96,6 +96,40 @@ long emu_write(int fd, const void* source, size_t count) {
   }
 }
 
+long emu_pread64(int fd, void* destination, size_t count, int64_t offset) {
+  auto& manager=descriptors();
+  if (!manager.is_allocated(fd)) return -EBADF;
+  if (manager.get_fd_type(fd)!=FdType::FILE) return -ESPIPE;
+  if (offset<0) return -EINVAL;
+  if (!count) return files().do_pread(fd,nullptr,0,offset);
+  constexpr size_t max_rw_count=0x7ffff000;
+  count=std::min(count,max_rw_count);
+  if (count>64*1024*1024)
+    throw std::runtime_error("pread staging exceeds 64MiB model limit");
+  std::vector<char> buffer(count);
+  const long result=files().do_pread(fd,buffer.data(),count,offset);
+  if (result>0 && !guest_write_exact(ptmc_state.pids[ptmc_state.cursor],destination,
+                                     buffer.data(),size_t(result)))
+    return -EFAULT;
+  return result;
+}
+
+long emu_pwrite64(int fd, const void* source, size_t count, int64_t offset) {
+  auto& manager=descriptors();
+  if (!manager.is_allocated(fd)) return -EBADF;
+  if (manager.get_fd_type(fd)!=FdType::FILE) return -ESPIPE;
+  if (offset<0) return -EINVAL;
+  constexpr size_t max_rw_count=0x7ffff000;
+  count=std::min(count,max_rw_count);
+  if (!count) return files().do_pwrite(fd,nullptr,0,offset);
+  if (count>64*1024*1024)
+    throw std::runtime_error("pwrite staging exceeds 64MiB model limit");
+  std::vector<char> buffer(count);
+  if (!guest_read_exact(ptmc_state.pids[ptmc_state.cursor],source, buffer.data(), count))
+    return -EFAULT;
+  return files().do_pwrite(fd,buffer.data(),count,offset);
+}
+
 long emu_writev(int fd, const iovec* guest, size_t raw_count) {
   auto& manager=descriptors();
   if (!manager.is_allocated(fd)) return -EBADF;
@@ -169,6 +203,47 @@ long emu_writev(int fd, const iovec* guest, size_t raw_count) {
   return files().do_write(fd,payload.data(),payload.size());
 }
 
+long emu_pwritev(int fd, const iovec* guest, size_t raw_count, int64_t offset) {
+  auto& manager=descriptors();
+  if (!manager.is_allocated(fd)) return -EBADF;
+  if (manager.get_fd_type(fd)!=FdType::FILE) return -ESPIPE;
+  if (offset<0) return -EINVAL;
+  const uint32_t count=static_cast<uint32_t>(raw_count);
+  if (count>1024) return -EINVAL;
+  const auto metadata=reinterpret_cast<uintptr_t>(guest);
+  if (count && !writev_range_ok(metadata,count*sizeof(iovec))) return -EFAULT;
+  const pid_t pid=ptmc_state.pids[ptmc_state.cursor];
+  std::vector<iovec> entries(count);
+  for (size_t i=0;i<count;++i) {
+    const auto item=metadata+i*sizeof(iovec);
+    if (!guest_read_exact(pid,reinterpret_cast<const void*>(item+offsetof(iovec,iov_len)),
+                          &entries[i].iov_len,sizeof(entries[i].iov_len))) return -EFAULT;
+    if (!guest_read_exact(pid,reinterpret_cast<const void*>(item+offsetof(iovec,iov_base)),
+                          &entries[i].iov_base,sizeof(entries[i].iov_base))) return -EFAULT;
+    if (entries[i].iov_len>size_t(SSIZE_MAX)) return -EINVAL;
+  }
+  constexpr size_t max_rw_count=0x7ffff000;
+  if (count==1) entries[0].iov_len=std::min(entries[0].iov_len,max_rw_count);
+  for (const auto& entry:entries)
+    if (!writev_range_ok(reinterpret_cast<uintptr_t>(entry.iov_base),entry.iov_len)) return -EFAULT;
+  size_t total=0;
+  for (auto& entry:entries) {
+    entry.iov_len=std::min(entry.iov_len,max_rw_count-total);
+    total+=entry.iov_len;
+  }
+  if (total>64*1024*1024)
+    throw std::runtime_error("pwritev staging exceeds 64MiB model limit");
+  if (total) files().require_unmapped_file(files().open_files.at(fd).path);
+  std::string payload(total,'\0');
+  size_t copied=0;
+  for (const auto& entry:entries) {
+    if (entry.iov_len && !guest_read_exact(pid,entry.iov_base,payload.data()+copied,entry.iov_len))
+      return -EFAULT;
+    copied+=entry.iov_len;
+  }
+  return files().do_pwrite(fd,payload.data(),payload.size(),offset);
+}
+
 long emu_close(int fd) {
   require_no_pending_fd(ptmc_state.cursor, fd);
   auto& manager=descriptors();
@@ -217,6 +292,25 @@ int emu_ftruncate(int fd, int64_t length) {
   if (manager.get_fd_type(fd)!=FdType::FILE) return -EINVAL;
   require_file(fd);
   return files().do_ftruncate(fd,length);
+}
+
+int emu_fallocate(int fd, int mode, int64_t offset, int64_t length) {
+  auto& manager=descriptors();
+  if (!manager.is_allocated(fd)) return -EBADF;
+  if (manager.get_fd_type(fd)!=FdType::FILE) return -ENODEV;
+  require_file(fd);
+  return files().do_fallocate(fd,mode,offset,length);
+}
+
+long emu_fadvise64(int fd, int64_t offset, int64_t length, int advice) {
+  auto& manager=descriptors();
+  if (!manager.is_allocated(fd)) return -EBADF;
+  if (manager.get_fd_type(fd)!=FdType::FILE) return -ESPIPE;
+  if (offset < 0 || (length < 0 && length != -1)) return -EINVAL;
+  if (advice < POSIX_FADV_NORMAL || advice > POSIX_FADV_NOREUSE) return -EINVAL;
+  // Advising the kernel about caching has no semantic effect on the virtual
+  // filesystem and deliberately does not alter its content or access time.
+  return 0;
 }
 int emu_fsync(int fd) {
   auto& manager=descriptors();
