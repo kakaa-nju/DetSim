@@ -38,6 +38,7 @@ long emu_vfs_mkdirat(int dirfd, const char* path, mode_t mode);
 long emu_vfs_rmdir(int dirfd, const char* path);
 long emu_memfd_create(const char* name, unsigned int flags);
 long emu_flock(int fd, int operation);
+long emu_eventfd2(unsigned int initval, int flags);
 long emu_pipe(int pipefd[2], int flags);
 long emu_pipe2(int pipefd[2], int flags);
 
@@ -262,6 +263,25 @@ class FileSystemState
 
   std::map<int, Pipe> pipes_;
   std::map<int, int> pipe_fds_;
+
+  struct EventFd
+  {
+    uint64_t counter = 0;
+    bool semaphore = false;
+
+    template <class Archive>
+    void serialize(Archive& ar) { ar(counter, semaphore); }
+  };
+
+  // eventfd instances are per-fd counters; one descriptor owns one counter.
+  std::map<int, EventFd> eventfds_;
+
+  int do_eventfd2(unsigned int initval, int flags);
+  ssize_t do_eventfd_read(int fd, uint64_t* value);
+  int do_eventfd_write(int fd, uint64_t value);
+  int do_eventfd_close(int fd);
+  const EventFd* get_eventfd(int fd) const;
+  EventFd* get_eventfd_mutable(int fd);
 
   int do_pipe(int pipefd[2], int flags);
   bool is_pipe(int fd) const;

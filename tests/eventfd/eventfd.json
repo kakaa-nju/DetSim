@@ -1,0 +1,12 @@
+{
+  "Loglevel": 1,
+  "Nodes": 1,
+  "Tracee": [["./eventfd", "0"]],
+  "Addr": ["192.168.0.1"],
+  "WorkingDir": "/",
+  "Checkpoint": ["write", "eventfd2"],
+  "RuntimeProfile": {
+    "fixed_layout": true,
+    "startup_syscall": 11
+  }
+}

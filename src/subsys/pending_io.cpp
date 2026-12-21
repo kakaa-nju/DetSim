@@ -88,6 +88,12 @@ static bool io_retry_ready(const FdManager& manager, const FileSystemState& fs,
   if (!manager.is_allocated(fd)) return true;
   if (epoll_call(call.nr)) return network.epoll_ready(fd, fs);
   if (!data_call(call.nr)) throw std::runtime_error("Unknown pending I/O syscall");
+  if (manager.get_fd_type(fd) == FdType::EVENTFD) {
+    const auto* event = fs.get_eventfd(fd);
+    if (!event) return true;
+    return call.nr == SYS_write ? event->counter != UINT64_MAX
+                                : event->counter != 0;
+  }
   if (manager.get_fd_type(fd) == FdType::PIPE) {
     const auto descriptor = fs.pipe_fds_.find(fd);
     if (descriptor == fs.pipe_fds_.end()) return true;

@@ -256,7 +256,8 @@ const char* fd_kind(FdType kind) {
   switch (kind) {
     case FdType::FILE:return "file"; case FdType::SOCKET:return "socket";
     case FdType::EPOLL:return "epoll"; case FdType::PIPE:return "pipe";
-    case FdType::STDIO:return "stdio"; case FdType::UNKNOWN:return "unknown";
+    case FdType::STDIO:return "stdio"; case FdType::EVENTFD:return "eventfd";
+    case FdType::UNKNOWN:return "unknown";
   }
   throw std::runtime_error("Unknown descriptor kind");
 }

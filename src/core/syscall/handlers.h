@@ -81,6 +81,8 @@ int handle_mkdirat(pid_t pid, syscall_info &info);
 int handle_rmdir(pid_t pid, syscall_info &info);
 int handle_memfd_create(pid_t pid, syscall_info &info);
 int handle_flock(pid_t pid, syscall_info &info);
+int handle_eventfd(pid_t pid, syscall_info &info);
+int handle_eventfd2(pid_t pid, syscall_info &info);
 int handle_lseek(pid_t pid, syscall_info &info);
 int handle_stat(pid_t pid, syscall_info &info);
 int handle_fstat(pid_t pid, syscall_info &info);

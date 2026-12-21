@@ -13,6 +13,7 @@ enum class FdType
   EPOLL,
   PIPE,
   STDIO,
+  EVENTFD,
   UNKNOWN
 };
 

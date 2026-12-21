@@ -428,7 +428,8 @@ void tracee_state::validate_io_state() const
     const int fd=static_cast<int>(call.args[0]);
     require(manager.is_allocated(fd));
     const auto kind=manager.get_fd_type(fd);
-    if(call.nr==SYS_read || call.nr==SYS_write) require(kind==FdType::PIPE || kind==FdType::SOCKET);
+    if(call.nr==SYS_read || call.nr==SYS_write)
+      require(kind==FdType::PIPE || kind==FdType::SOCKET || kind==FdType::EVENTFD);
     else if(call.nr==SYS_recvfrom || call.nr==SYS_accept || call.nr==SYS_accept4) require(kind==FdType::SOCKET);
     else require(kind==FdType::EPOLL);
   }
@@ -436,10 +437,16 @@ void tracee_state::validate_io_state() const
     const auto kind = manager.get_fd_type(fd);
     const bool file = files.contains(fd), socket = sockets.contains(fd);
     const bool epoll = epolls.contains(fd), pipe = pipe_fds.contains(fd);
-    require(int(file) + int(socket) + int(epoll) + int(pipe) == 1);
+    const bool eventfd = fs_state.eventfds_.contains(fd);
+    require(int(file) + int(socket) + int(epoll) + int(pipe) + int(eventfd) == 1);
     require((file && (kind == FdType::FILE || kind == FdType::STDIO)) ||
             (socket && kind == FdType::SOCKET) ||
-            (epoll && kind == FdType::EPOLL) || (pipe && kind == FdType::PIPE));
+            (epoll && kind == FdType::EPOLL) || (pipe && kind == FdType::PIPE) ||
+            (eventfd && kind == FdType::EVENTFD));
+  }
+  for (const auto &[fd, event] : fs_state.eventfds_) {
+    (void)event;
+    require(manager.is_allocated(fd) && manager.get_fd_type(fd) == FdType::EVENTFD);
   }
   for (const auto &[fd, file] : files) {
     const auto kind = manager.get_fd_type(fd);
@@ -501,7 +508,8 @@ void tracee_state::validate_io_state() const
     require(manager.get_fd_type(fd) == FdType::EPOLL && epoll.epoll_fd == fd);
     for (const auto &[watched, watch] : epoll.watched_fds) {
       const auto kind = manager.get_fd_type(watched);
-      require(watched != fd && (kind == FdType::SOCKET || kind == FdType::PIPE) &&
+      require(watched != fd && (kind == FdType::SOCKET || kind == FdType::PIPE ||
+                               kind == FdType::EVENTFD) &&
               !(watch.events & ~(EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
     }
   }

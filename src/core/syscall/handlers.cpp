@@ -231,6 +231,8 @@ int handle(pid_t pid, syscall_info &info) {
         case SYS_rmdir:     return handle_rmdir(pid, info);
         case SYS_memfd_create: return handle_memfd_create(pid, info);
         case SYS_flock:     return handle_flock(pid, info);
+        case SYS_eventfd:   return handle_eventfd(pid, info);
+        case SYS_eventfd2:  return handle_eventfd2(pid, info);
         case SYS_lseek:     return handle_lseek(pid, info);
         case SYS_stat:      return handle_stat(pid, info);
         case SYS_fstat:     return handle_fstat(pid, info);
@@ -427,6 +429,21 @@ int handle_memfd_create(pid_t pid, syscall_info &info) {
 int handle_flock(pid_t pid, syscall_info &info) {
     const long result = emu_flock(static_cast<int>(info.args[0]),
                                   static_cast<int>(info.args[1]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_eventfd(pid_t pid, syscall_info &info) {
+    const long result = emu_eventfd2(static_cast<unsigned int>(info.args[0]), 0);
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_eventfd2(pid_t pid, syscall_info &info) {
+    const long result = emu_eventfd2(static_cast<unsigned int>(info.args[0]),
+                                     static_cast<int>(info.args[1]));
     tracee_set_rax(pid, result);
     info.rval = result;
     return CKPT_YES;

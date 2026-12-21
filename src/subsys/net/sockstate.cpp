@@ -1240,7 +1240,8 @@ int SockState::do_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
   FdType type = fd_manager_->get_fd_type(fd);
   if (type == FdType::EPOLL)
     throw std::runtime_error("Nested epoll is unsupported");
-  if (type != FdType::SOCKET && type != FdType::PIPE) return -EPERM;
+  if (type != FdType::SOCKET && type != FdType::PIPE &&
+      type != FdType::EVENTFD) return -EPERM;
   if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD && op != EPOLL_CTL_DEL)
     return -EINVAL;
   auto &instance = it->second;
@@ -1284,6 +1285,9 @@ uint32_t SockState::ready_events(int fd, const FileSystemState& fs) const
         ready |= EPOLLOUT;
       }
     }
+  } else if (const auto* event = fs.get_eventfd(fd)) {
+    if (event->counter != 0) ready |= EPOLLIN;
+    if (event->counter != UINT64_MAX) ready |= EPOLLOUT;
   } else {
     auto pipe_fd = fs.pipe_fds_.find(fd);
     if (pipe_fd != fs.pipe_fds_.end()) {

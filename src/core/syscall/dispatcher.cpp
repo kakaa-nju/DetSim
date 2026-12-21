@@ -168,6 +168,7 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
         case SYS_faccessat2:
         case SYS_memfd_create:
         case SYS_flock:
+        case SYS_eventfd: case SYS_eventfd2:
             return SyscallRoute(SyscallCategory::EMULATED,
                                SyscallAction::EMULATE,
                                "VFS syscall - emulated");
@@ -183,7 +184,6 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
         case SYS_getdents:
         case SYS_fchdir: case SYS_sync: case SYS_syncfs:
         case SYS_readahead:
-        case SYS_eventfd: case SYS_eventfd2:
         case SYS_timerfd_create: case SYS_timerfd_settime: case SYS_timerfd_gettime:
         case SYS_inotify_init: case SYS_inotify_init1: case SYS_inotify_add_watch: case SYS_inotify_rm_watch:
         case SYS_io_uring_setup: case SYS_io_uring_register: case SYS_io_uring_enter:
@@ -407,6 +407,8 @@ int SyscallDispatcher::on_exit(pid_t pid, syscall_info& info)
         case SYS_rmdir:
         case SYS_memfd_create:
         case SYS_flock:
+        case SYS_eventfd:
+        case SYS_eventfd2:
         case SYS_close:
         case SYS_lseek:
         case SYS_stat:

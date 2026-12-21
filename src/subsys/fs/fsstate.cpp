@@ -27,6 +27,7 @@
 #include <libgen.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/sysmacros.h>
@@ -193,7 +194,7 @@ template <class Archive>
 void FileSystemState::serialize(Archive &ar)
 {
   /* Note: fd_manager_ is shared and not serialized per instance */
-  ar(filesystem, open_files, cwd, mappings, pipes_, pipe_fds_, creation_mask_, virtual_file_mappings, virtual_file_mapping_sources, next_inode_);
+  ar(filesystem, open_files, cwd, mappings, pipes_, pipe_fds_, eventfds_, creation_mask_, virtual_file_mappings, virtual_file_mapping_sources, next_inode_);
   uint64_t previous_end = 0;
   bool first = true;
   for (const auto& [start, end] : virtual_file_mappings) {
@@ -1749,6 +1750,82 @@ int FileSystemState::do_pipe_close(int fd)
   return 0;
 }
 
+const FileSystemState::EventFd* FileSystemState::get_eventfd(int fd) const
+{
+  const auto it = eventfds_.find(fd);
+  return it == eventfds_.end() ? nullptr : &it->second;
+}
+
+FileSystemState::EventFd* FileSystemState::get_eventfd_mutable(int fd)
+{
+  auto it = eventfds_.find(fd);
+  return it == eventfds_.end() ? nullptr : &it->second;
+}
+
+int FileSystemState::do_eventfd2(unsigned int initval, int flags)
+{
+  const int supported = EFD_SEMAPHORE | EFD_CLOEXEC | EFD_NONBLOCK;
+  if (flags & ~supported) return -EINVAL;
+  if (!fd_manager_) return -EMFILE;
+  const int fd = allocate_fd(FdType::EVENTFD,
+      O_RDWR | ((flags & EFD_NONBLOCK) ? O_NONBLOCK : 0),
+      (flags & EFD_CLOEXEC) ? FD_CLOEXEC : 0);
+  if (fd < 0) return fd;
+  try {
+    eventfds_.emplace(fd, EventFd{static_cast<uint64_t>(initval),
+                                  (flags & EFD_SEMAPHORE) != 0});
+  } catch (...) {
+    release_fd(fd);
+    throw;
+  }
+  return fd;
+}
+
+ssize_t FileSystemState::do_eventfd_read(int fd, uint64_t* value)
+{
+  if (!fd_manager_ || !fd_manager_->is_allocated(fd) ||
+      fd_manager_->get_fd_type(fd) != FdType::EVENTFD)
+    return -EBADF;
+  auto it = eventfds_.find(fd);
+  if (it == eventfds_.end())
+    throw std::runtime_error("Eventfd descriptor has no counter payload");
+  EventFd& event = it->second;
+  if (event.counter == 0) return -EAGAIN;
+  if (event.semaphore) {
+    *value = 1;
+    --event.counter;
+  } else {
+    *value = event.counter;
+    event.counter = 0;
+  }
+  return 8;
+}
+
+int FileSystemState::do_eventfd_write(int fd, uint64_t value)
+{
+  if (!fd_manager_ || !fd_manager_->is_allocated(fd) ||
+      fd_manager_->get_fd_type(fd) != FdType::EVENTFD)
+    return -EBADF;
+  auto it = eventfds_.find(fd);
+  if (it == eventfds_.end())
+    throw std::runtime_error("Eventfd descriptor has no counter payload");
+  if (value == UINT64_MAX) return -EINVAL;
+  EventFd& event = it->second;
+  if (event.counter > UINT64_MAX - value) return -EAGAIN;
+  event.counter += value;
+  return 8;
+}
+
+int FileSystemState::do_eventfd_close(int fd)
+{
+  if (!fd_manager_ || !fd_manager_->is_allocated(fd) ||
+      fd_manager_->get_fd_type(fd) != FdType::EVENTFD ||
+      eventfds_.erase(fd) == 0)
+    return -EBADF;
+  release_fd(fd);
+  return 0;
+}
+
 long emu_pipe(int pipefd[2], int flags)
 {
   auto &fs = ptmc_state.fs_states[ptmc_state.cursor];
@@ -1756,6 +1833,12 @@ long emu_pipe(int pipefd[2], int flags)
 }
 
 long emu_pipe2(int pipefd[2], int flags) { return emu_pipe(pipefd, flags); }
+
+long emu_eventfd2(unsigned int initval, int flags)
+{
+  return ptmc_state.fs_states[ptmc_state.cursor].do_eventfd2(initval, flags);
+}
+
 template <class Archive>
 void FileSystemState::Pipe::serialize(Archive &ar)
 {

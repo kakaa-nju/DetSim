@@ -49,6 +49,16 @@ long emu_read(int fd, void* destination, size_t count) {
                  : network().do_recv(fd,destination,count,0);
     }
     case FdType::PIPE: return files().do_pipe_read(fd,destination,count);
+    case FdType::EVENTFD: {
+      if (count < 8) return -EINVAL;
+      uint64_t value = 0;
+      const ssize_t result = files().do_eventfd_read(fd, &value);
+      if (result != 8) return result;
+      if (!guest_write_exact(ptmc_state.pids[ptmc_state.cursor], destination,
+                             &value, sizeof(value)))
+        return -EFAULT;
+      return 8;
+    }
     case FdType::EPOLL: return -EINVAL;
     case FdType::FILE:
     case FdType::STDIO: {
@@ -82,6 +92,14 @@ long emu_write(int fd, const void* source, size_t count) {
                  : network().do_send(fd,source,count,0);
     }
     case FdType::PIPE: return files().do_pipe_write(fd,source,count);
+    case FdType::EVENTFD: {
+      if (count != 8) return -EINVAL;
+      uint64_t value = 0;
+      if (!guest_read_exact(ptmc_state.pids[ptmc_state.cursor], source,
+                            &value, sizeof(value)))
+        return -EFAULT;
+      return files().do_eventfd_write(fd, value);
+    }
     case FdType::EPOLL: return -EINVAL;
     case FdType::FILE:
     case FdType::STDIO: {
@@ -135,6 +153,7 @@ long emu_writev(int fd, const iovec* guest, size_t raw_count) {
   if (!manager.is_allocated(fd)) return -EBADF;
   const auto type=manager.get_fd_type(fd);
   if (type==FdType::EPOLL) return -EINVAL;
+  if (type==FdType::EVENTFD) return -EINVAL;
   if (type==FdType::FILE || type==FdType::STDIO) require_file(fd);
   // Accepted sockets have their own access contract, rather than file flags.
   if ((type==FdType::FILE || type==FdType::STDIO || type==FdType::PIPE) &&
@@ -252,6 +271,7 @@ long emu_close(int fd) {
   switch (manager.get_fd_type(fd)) {
     case FdType::SOCKET: result=network().do_close(fd);break;
     case FdType::PIPE: result=files().do_pipe_close(fd);break;
+    case FdType::EVENTFD: result=files().do_eventfd_close(fd);break;
     case FdType::EPOLL: result=network().do_epoll_close(fd);break;
     case FdType::FILE:
     case FdType::STDIO: require_file(fd);result=files().do_close(fd);break;
@@ -276,6 +296,7 @@ long emu_fstat(int fd, struct stat* destination) {
     }
     case FdType::SOCKET: value.st_mode=S_IFSOCK|0600;break;
     case FdType::PIPE: value.st_mode=S_IFIFO|0600;break;
+    case FdType::EVENTFD: value.st_mode=S_IFREG|0600;break;
     case FdType::EPOLL: value.st_mode=0600;break;
     default: throw std::runtime_error("Unsupported virtual descriptor kind");
   }
@@ -398,6 +419,14 @@ uint32_t descriptor_readiness(int fd) {
   }
   if (type == FdType::EPOLL) {
     return network().epoll_ready(fd, ptmc_state.cursor) ? POLLIN : 0;
+  }
+  if (type == FdType::EVENTFD) {
+    const auto* event = files().get_eventfd(fd);
+    if (!event) throw std::runtime_error("Eventfd descriptor has no counter payload");
+    uint32_t ready = 0;
+    if (event->counter != 0) ready |= POLLIN;
+    if (event->counter != UINT64_MAX) ready |= POLLOUT;
+    return ready;
   }
   if (type != FdType::SOCKET && type != FdType::PIPE)
     throw std::runtime_error("Unsupported select descriptor kind");
@@ -552,6 +581,11 @@ static long poll_scan_impl(struct pollfd* fds, uint32_t count, bool materialize)
         ready=POLLIN|POLLOUT|POLLRDNORM|POLLWRNORM;
       } else if (type==FdType::EPOLL) {
         if (network().epoll_ready(entry.fd,ptmc_state.cursor)) ready=POLLIN|POLLRDNORM;
+      } else if (type==FdType::EVENTFD) {
+        const auto* event=files().get_eventfd(entry.fd);
+        if (!event) throw std::runtime_error("Eventfd descriptor has no counter payload");
+        if (event->counter!=0) ready|=POLLIN|POLLRDNORM;
+        if (event->counter!=UINT64_MAX) ready|=POLLOUT|POLLWRNORM;
       } else {
         ready=network().ready_events(entry.fd,ptmc_state.cursor);
         if (type==FdType::SOCKET) {
