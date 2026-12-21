@@ -1,0 +1,12 @@
+{
+  "Loglevel": 1,
+  "Nodes": 1,
+  "Tracee": [["./uname", "0"]],
+  "Addr": ["192.168.0.1"],
+  "WorkingDir": "/",
+  "Checkpoint": ["uname"],
+  "RuntimeProfile": {
+    "fixed_layout": true,
+    "startup_syscall": 11
+  }
+}

@@ -152,4 +152,16 @@ int handle_clock_nanosleep(pid_t pid, syscall_info &info);
 } // namespace time
 } // namespace handlers
 
+/* ======================================================================
+ * Miscellaneous system information handlers
+ * ====================================================================== */
+
+namespace handlers {
+namespace misc {
+
+int handle_uname(pid_t pid, syscall_info &info);
+
+} // namespace misc
+} // namespace handlers
+
 #endif /* __SYSCALL_HANDLERS_H */

@@ -123,6 +123,7 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
         case SYS_time:
         case SYS_getrandom:
         case SYS_sysinfo:
+        case SYS_uname:
         case SYS_sched_getaffinity:
         case SYS_rt_sigaction:
         case SYS_setitimer:
@@ -477,6 +478,9 @@ int SyscallDispatcher::on_exit(pid_t pid, syscall_info& info)
         case SYS_pselect6:
         case SYS_clock_nanosleep:
             return handle_time_exit(pid, info);
+
+        case SYS_uname:
+            return handlers::misc::handle_uname(pid, info);
 
         case SYS_clock_gettime: case SYS_clock_getres: case SYS_time:
         case SYS_getrandom: case SYS_sysinfo: case SYS_sched_getaffinity: case SYS_rt_sigaction:

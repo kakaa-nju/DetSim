@@ -21,8 +21,10 @@
 #include <linux/sched.h>
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <sys/mman.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <sys/ptrace.h>
 #include <fcntl.h>
@@ -731,6 +733,43 @@ int handle(pid_t pid, syscall_info &info) {
 
 } // namespace futex
 } // namespace handlers
+
+/* ======================================================================
+ * Miscellaneous system information handlers
+ * ====================================================================== */
+
+namespace handlers {
+namespace misc {
+
+int handle_uname(pid_t pid, syscall_info &info) {
+    struct utsname value{};
+    // Report a fixed virtual x86-64 Linux identity. Runtime probes such as
+    // libuv's kernel feature checks then behave identically on every host and
+    // remain independent of the kernel that happens to run the tracer.
+    auto copy_field = [](char (&destination)[_UTSNAME_LENGTH], const char *source) {
+        size_t length = std::char_traits<char>::length(source);
+        if (length >= sizeof(destination)) length = sizeof(destination) - 1;
+        std::memcpy(destination, source, length);
+        destination[length] = '\0';
+    };
+    copy_field(value.sysname, "Linux");
+    copy_field(value.nodename, "detsim");
+    copy_field(value.release, "6.8.0-detsim");
+    copy_field(value.version, "#1 SMP PREEMPT_DYNAMIC");
+    copy_field(value.machine, "x86_64");
+    copy_field(value.domainname, "(none)");
+    long result = 0;
+    if (!guest_write_exact(pid, reinterpret_cast<void *>(info.args[0]),
+                           &value, sizeof(value)))
+        result = -EFAULT;
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+} // namespace misc
+} // namespace handlers
+
 /* ======================================================================
  * Time Handlers
  * ====================================================================== */
