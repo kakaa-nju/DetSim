@@ -1,0 +1,16 @@
+{
+  "Loglevel": 0,
+  "Nodes": 1,
+  "Tracee": [["./fs_choice", "0"]],
+  "Addr": ["192.168.0.1"],
+  "WorkingDir": "/",
+  "FSMap": [],
+  "ChoosePoint": [
+    {"syscall": "write", "choose": 2}
+  ],
+  "ChooseFunc": "./choose.so",
+  "RuntimeProfile": {
+    "fixed_layout": true,
+    "startup_syscall": 11
+  }
+}

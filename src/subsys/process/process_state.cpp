@@ -226,27 +226,6 @@ emu_context current_emu_context() {
                        ptmc_state.process_states[node], ptmc_state.time[node]};
 }
 
-/* Branch index of the running choice point; it is only consumed while
- * ptmc_state.n_choose says a choice point is active. */
-int active_choice() {
-    return ptmc_state.choose;
-}
-
-/* Ask the configured choose_<syscall> plugin for the selected outcome. Returns
- * nothing when no branch applies, so the caller runs its default model. */
-std::optional<long> emu_choose_value(const emu_context& ctx, const syscall_info& info, int choice) {
-    if (ptmc_state.n_choose <= 0 || !choose_syswhat[info.nr]) return std::nullopt;
-    uint64_t args[6];
-    for (int i = 0; i < 6; ++i)
-        args[i] = static_cast<uint64_t>(info.args[i]);
-    choose_in in(info.nr, ctx.pid, ctx.node, args, ctx.now);
-    choose_out *out = choose_syswhat[info.nr](ctx.pid, choice, in);
-    if (!out) return std::nullopt;
-    const long result = emu_apply_choose_out(ctx.pid, info, *out);
-    delete out;
-    return result;
-}
-
 long emu_prctl(const emu_context& ctx, const syscall_info& info) {
     const uint32_t option=info.args[0];
     if(option!=PR_CAPBSET_READ && option!=PR_SET_NAME && option!=PR_GET_NAME)
@@ -297,8 +276,7 @@ long emu_prlimit64(const emu_context& ctx, const syscall_info& info) {
     return emu_resource_limit(ctx,info,true);
 }
 
-long emu_clock_gettime_with_choice(const emu_context& ctx, const syscall_info& info, int choice) {
-    if(auto chosen=emu_choose_value(ctx,info,choice)) return *chosen;
+long emu_clock_gettime(const emu_context& ctx, const syscall_info& info) {
     validate_clock(static_cast<int>(info.args[0]));
     const timespec value=info.nr==SYS_clock_getres ? timespec{0,1000}
                                                   : timespec{ctx.now.tv_sec,ctx.now.tv_usec*1000};
@@ -311,8 +289,7 @@ long emu_time(const emu_context& ctx, const syscall_info& info) {
     return !info.args[0] || ctx.write(info.args[0],value)?value:-EFAULT;
 }
 
-long emu_getrandom_with_choice(const emu_context& ctx, const syscall_info& info, int choice) {
-    if(auto chosen=emu_choose_value(ctx,info,choice)) return *chosen;
+long emu_getrandom(const emu_context& ctx, const syscall_info& info) {
     const unsigned flags=info.args[2];
     if((flags&~(GRND_NONBLOCK|GRND_RANDOM|GRND_INSECURE)) ||
        ((flags&GRND_RANDOM) && (flags&GRND_INSECURE))) return -EINVAL;
@@ -341,8 +318,7 @@ bool emu_affinity_target_alive(const emu_context& ctx, int32_t target) {
     return false;
 }
 
-long emu_sched_getaffinity_with_choice(const emu_context& ctx, const syscall_info& info, int choice) {
-    if(auto chosen=emu_choose_value(ctx,info,choice)) return *chosen;
+long emu_sched_getaffinity(const emu_context& ctx, const syscall_info& info) {
     // Fixed x86-64 machine profile: one available CPU, one kernel mask word.
     // Linux accepts unsigned-int len (including its bit-count wrap), checks
     // word alignment before PID lookup, and returns bytes copied, not zero.
@@ -353,8 +329,7 @@ long emu_sched_getaffinity_with_choice(const emu_context& ctx, const syscall_inf
     return ctx.write(info.args[2],mask)?long(sizeof(mask)):-EFAULT;
 }
 
-long emu_sysinfo_with_choice(const emu_context& ctx, const syscall_info& info, int choice) {
-    if(auto chosen=emu_choose_value(ctx,info,choice)) return *chosen;
+long emu_sysinfo(const emu_context& ctx, const syscall_info& info) {
     struct sysinfo value{};
     value.uptime=ctx.now.tv_sec;value.totalram=1ULL<<30;value.freeram=1ULL<<29;
     value.procs=NP;value.mem_unit=1;
@@ -408,17 +383,20 @@ long emu_umask(const emu_context& ctx, const syscall_info& info) {
 
 long emu_process_syscall(const syscall_info& info) {
     const emu_context ctx=current_emu_context();
-    const int choice=active_choice();
+    /* A configured choose_<syscall> replaces the whole process-model result
+     * (and skips every default side effect) before the model dispatches. */
+    if (auto chosen = emu_choose_result(ctx.pid, info))
+        return *chosen;
     switch(info.nr) {
     case SYS_prctl: return emu_prctl(ctx,info);
     case SYS_getrlimit: return emu_getrlimit(ctx,info);
     case SYS_prlimit64: return emu_prlimit64(ctx,info);
     case SYS_clock_gettime: case SYS_clock_getres:
-        return emu_clock_gettime_with_choice(ctx,info,choice);
+        return emu_clock_gettime(ctx,info);
     case SYS_time: return emu_time(ctx,info);
-    case SYS_getrandom: return emu_getrandom_with_choice(ctx,info,choice);
-    case SYS_sched_getaffinity: return emu_sched_getaffinity_with_choice(ctx,info,choice);
-    case SYS_sysinfo: return emu_sysinfo_with_choice(ctx,info,choice);
+    case SYS_getrandom: return emu_getrandom(ctx,info);
+    case SYS_sched_getaffinity: return emu_sched_getaffinity(ctx,info);
+    case SYS_sysinfo: return emu_sysinfo(ctx,info);
     case SYS_rt_sigaction: return emu_rt_sigaction(ctx,info);
     case SYS_setitimer: return emu_setitimer(ctx,info);
     case SYS_getitimer: return emu_getitimer(ctx,info);

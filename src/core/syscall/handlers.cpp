@@ -46,6 +46,16 @@ static int finish_io_call(pid_t pid, syscall_info& info, long result,
     return CKPT_YES;
 }
 
+/* Publish a fully materialized syscall result. A ChooseFunc branch replaces
+ * the default model whole: the handler returns here before touching any
+ * virtual filesystem state, so a chosen failure leaves offsets, descriptors
+ * and file contents exactly as they were. */
+static int finish_direct_call(pid_t pid, syscall_info& info, long result) {
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
 /* ======================================================================
  * Network Handlers
  * ====================================================================== */
@@ -79,6 +89,8 @@ int handle(pid_t pid, syscall_info &info) {
 }
 
 int handle_sendto(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_sendto(info.args[0], (void *)info.args[1], info.args[2],
                           info.args[3], (struct sockaddr *)info.args[4],
                           (socklen_t)info.args[5]);
@@ -96,6 +108,8 @@ int handle_recvfrom(pid_t pid, syscall_info &info) {
 }
 
 int handle_socket(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_socket(info.args[0], info.args[1], info.args[2]);
     tracee_set_rax(pid, ret);
     info.rval = ret;
@@ -103,6 +117,8 @@ int handle_socket(pid_t pid, syscall_info &info) {
 }
 
 int handle_connect(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_connect(info.args[0], (const struct sockaddr *)info.args[1],
                            info.args[2]);
     tracee_set_rax(pid, ret);
@@ -111,6 +127,8 @@ int handle_connect(pid_t pid, syscall_info &info) {
 }
 
 int handle_bind(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_bind(info.args[0], (const struct sockaddr *)info.args[1],
                         info.args[2]);
     tracee_set_rax(pid, ret);
@@ -119,6 +137,8 @@ int handle_bind(pid_t pid, syscall_info &info) {
 }
 
 int handle_listen(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_listen(info.args[0], info.args[1]);
     tracee_set_rax(pid, ret);
     info.rval = ret;
@@ -126,13 +146,19 @@ int handle_listen(pid_t pid, syscall_info &info) {
 }
 
 int handle_accept(pid_t pid, syscall_info &info) {
-    long ret = info.nr==SYS_accept4
-        ? emu_accept4(info.args[0],(struct sockaddr*)info.args[1],(socklen_t*)info.args[2],info.args[3])
-        : emu_accept(info.args[0],(struct sockaddr*)info.args[1],(socklen_t*)info.args[2]);
+    long ret;
+    if (auto chosen = emu_choose_result(pid, info))
+        ret = *chosen;
+    else
+        ret = info.nr==SYS_accept4
+            ? emu_accept4(info.args[0],(struct sockaddr*)info.args[1],(socklen_t*)info.args[2],info.args[3])
+            : emu_accept(info.args[0],(struct sockaddr*)info.args[1],(socklen_t*)info.args[2]);
     return finish_io_call(pid,info,ret);
 }
 
 int handle_setsockopt(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_setsockopt(info.args[0], info.args[1], info.args[2],
                               (void *)info.args[3], info.args[4]);
     tracee_set_rax(pid, ret);
@@ -141,6 +167,8 @@ int handle_setsockopt(pid_t pid, syscall_info &info) {
 }
 
 int handle_getsockopt(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_getsockopt(info.args[0], info.args[1], info.args[2],
                               (void *)info.args[3], (socklen_t *)info.args[4]);
     tracee_set_rax(pid, ret);
@@ -161,10 +189,14 @@ int handle_epoll_create(pid_t pid, syscall_info &info) {
 }
 
 int handle_getsockname(pid_t pid, syscall_info& info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result=emu_getsockname(info.args[0],(sockaddr*)info.args[1],(socklen_t*)info.args[2]);
     tracee_set_rax(pid,result);info.rval=result;return CKPT_NO;
 }
 int handle_getpeername(pid_t pid, syscall_info& info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result=emu_getpeername(info.args[0],(sockaddr*)info.args[1],(socklen_t*)info.args[2]);
     tracee_set_rax(pid,result);info.rval=result;return CKPT_NO;
 }
@@ -254,6 +286,8 @@ int handle(pid_t pid, syscall_info &info) {
         case SYS_access:
         case SYS_faccessat:
         case SYS_faccessat2: {
+            if (auto chosen = emu_choose_result(pid, info))
+                return finish_direct_call(pid, info, *chosen);
             const bool at = info.nr != SYS_access;
             const long result = emu_vfs_accessat(at ? static_cast<int>(info.args[0]) : AT_FDCWD,
                 (const char*)info.args[at ? 1 : 0], static_cast<int>(info.args[at ? 2 : 1]),
@@ -261,12 +295,16 @@ int handle(pid_t pid, syscall_info &info) {
             tracee_set_rax(pid,result); info.rval=result; return CKPT_YES;
         }
         case SYS_getdents64: {
+            if (auto chosen = emu_choose_result(pid, info))
+                return finish_direct_call(pid, info, *chosen);
             const long result=emu_vfs_getdents64(static_cast<int>(info.args[0]),
                 reinterpret_cast<void*>(info.args[1]),static_cast<unsigned int>(info.args[2]));
             tracee_set_rax(pid,result);info.rval=result;return CKPT_YES;
         }
         case SYS_readlink:
         case SYS_readlinkat: {
+            if (auto chosen = emu_choose_result(pid, info))
+                return finish_direct_call(pid, info, *chosen);
             const bool at = info.nr == SYS_readlinkat;
             const long result = emu_vfs_readlinkat(at ? static_cast<int>(info.args[0]) : AT_FDCWD,
                 (const char*)info.args[at ? 1 : 0], (char*)info.args[at ? 2 : 1], info.args[at ? 3 : 2]);
@@ -277,6 +315,8 @@ int handle(pid_t pid, syscall_info &info) {
 }
 
 int handle_open(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_vfs_openat(AT_FDCWD, (const char *)info.args[0], info.args[1], info.args[2]);
     tracee_set_rax(pid, ret);
     info.rval = ret;
@@ -284,6 +324,8 @@ int handle_open(pid_t pid, syscall_info &info) {
 }
 
 int handle_openat(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_vfs_openat(info.args[0], (const char *)info.args[1], info.args[2], info.args[3]);
     tracee_set_rax(pid, ret);
     info.rval = ret;
@@ -296,24 +338,9 @@ int handle_openat(pid_t pid, syscall_info &info) {
  * On that branch emu_read() is skipped, so the virtual file offset is left
  * untouched, matching a failed read(2) on Linux. */
 static long emu_read_with_choice(pid_t pid, syscall_info& info) {
-    const auto read_default = [&info]() {
-        return emu_read(info.args[0], (void *)info.args[1], info.args[2]);
-    };
-    if (ptmc_state.n_choose <= 0 || !choose_syswhat[SYS_read])
-        return read_default();
-
-    uint64_t args[6];
-    for (int i = 0; i < 6; ++i)
-        args[i] = static_cast<uint64_t>(info.args[i]);
-    choose_in in(SYS_read, pid, ptmc_state.cursor, args,
-                 ptmc_state.time[ptmc_state.cursor]);
-    choose_out *out = choose_syswhat[SYS_read](pid, ptmc_state.choose, in);
-    if (!out)
-        return read_default();
-
-    const long result = emu_apply_choose_out(pid, info, *out);
-    delete out;
-    return result;
+    if (auto chosen = emu_choose_result(pid, info))
+        return *chosen;
+    return emu_read(info.args[0], (void *)info.args[1], info.args[2]);
 }
 
 int handle_read(pid_t pid, syscall_info &info) {
@@ -322,11 +349,17 @@ int handle_read(pid_t pid, syscall_info &info) {
 }
 
 int handle_write(pid_t pid, syscall_info &info) {
-    long ret = emu_write(info.args[0], (const void *)info.args[1], info.args[2]);
+    long ret;
+    if (auto chosen = emu_choose_result(pid, info))
+        ret = *chosen;
+    else
+        ret = emu_write(info.args[0], (const void *)info.args[1], info.args[2]);
     return finish_io_call(pid,info,ret);
 }
 
 int handle_writev(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result=emu_writev(static_cast<int>(info.args[0]),
         reinterpret_cast<const iovec*>(info.args[1]),info.args[2]);
     // This bounded operation never creates an unfinished I/O call.
@@ -336,6 +369,8 @@ int handle_writev(pid_t pid, syscall_info &info) {
 }
 
 int handle_pread64(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result = emu_pread64(static_cast<int>(info.args[0]),
         reinterpret_cast<void*>(info.args[1]), info.args[2],
         static_cast<int64_t>(info.args[3]));
@@ -345,6 +380,8 @@ int handle_pread64(pid_t pid, syscall_info &info) {
 }
 
 int handle_pwrite64(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result = emu_pwrite64(static_cast<int>(info.args[0]),
         reinterpret_cast<const void*>(info.args[1]), info.args[2],
         static_cast<int64_t>(info.args[3]));
@@ -354,6 +391,8 @@ int handle_pwrite64(pid_t pid, syscall_info &info) {
 }
 
 int handle_pwritev(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result = emu_pwritev(static_cast<int>(info.args[0]),
         reinterpret_cast<const iovec*>(info.args[1]), info.args[2],
         static_cast<int64_t>(info.args[3]));
@@ -363,6 +402,8 @@ int handle_pwritev(pid_t pid, syscall_info &info) {
 }
 
 int handle_fallocate(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result = emu_fallocate(static_cast<int>(info.args[0]),
         static_cast<int>(info.args[1]), static_cast<int64_t>(info.args[2]),
         static_cast<int64_t>(info.args[3]));
@@ -372,6 +413,8 @@ int handle_fallocate(pid_t pid, syscall_info &info) {
 }
 
 int handle_fadvise64(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result = emu_fadvise64(static_cast<int>(info.args[0]),
         static_cast<int64_t>(info.args[1]), static_cast<int64_t>(info.args[2]),
         static_cast<int>(info.args[3]));
@@ -381,6 +424,8 @@ int handle_fadvise64(pid_t pid, syscall_info &info) {
 }
 
 int handle_statx(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     struct statx value{};
     long result = emu_vfs_statx(static_cast<int>(info.args[0]),
         reinterpret_cast<const char*>(info.args[1]), static_cast<int>(info.args[2]),
@@ -395,6 +440,8 @@ int handle_statx(pid_t pid, syscall_info &info) {
 }
 
 int handle_mkdir(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result = emu_vfs_mkdirat(AT_FDCWD,
         reinterpret_cast<const char*>(info.args[0]),
         static_cast<mode_t>(info.args[1]));
@@ -404,6 +451,8 @@ int handle_mkdir(pid_t pid, syscall_info &info) {
 }
 
 int handle_mkdirat(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result = emu_vfs_mkdirat(static_cast<int>(info.args[0]),
         reinterpret_cast<const char*>(info.args[1]),
         static_cast<mode_t>(info.args[2]));
@@ -413,6 +462,8 @@ int handle_mkdirat(pid_t pid, syscall_info &info) {
 }
 
 int handle_rmdir(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result = emu_vfs_rmdir(AT_FDCWD,
         reinterpret_cast<const char*>(info.args[0]));
     tracee_set_rax(pid, result);
@@ -421,6 +472,8 @@ int handle_rmdir(pid_t pid, syscall_info &info) {
 }
 
 int handle_memfd_create(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result = emu_memfd_create(
         reinterpret_cast<const char*>(info.args[0]), info.args[1]);
     tracee_set_rax(pid, result);
@@ -429,6 +482,8 @@ int handle_memfd_create(pid_t pid, syscall_info &info) {
 }
 
 int handle_flock(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result = emu_flock(static_cast<int>(info.args[0]),
                                   static_cast<int>(info.args[1]));
     tracee_set_rax(pid, result);
@@ -437,6 +492,8 @@ int handle_flock(pid_t pid, syscall_info &info) {
 }
 
 int handle_eventfd(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result = emu_eventfd2(static_cast<unsigned int>(info.args[0]), 0);
     tracee_set_rax(pid, result);
     info.rval = result;
@@ -444,6 +501,8 @@ int handle_eventfd(pid_t pid, syscall_info &info) {
 }
 
 int handle_eventfd2(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result = emu_eventfd2(static_cast<unsigned int>(info.args[0]),
                                      static_cast<int>(info.args[1]));
     tracee_set_rax(pid, result);
@@ -452,6 +511,8 @@ int handle_eventfd2(pid_t pid, syscall_info &info) {
 }
 
 int handle_close(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_close(info.args[0]);
     tracee_set_rax(pid, ret);
     info.rval = ret;
@@ -459,6 +520,8 @@ int handle_close(pid_t pid, syscall_info &info) {
 }
 
 int handle_lseek(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_vfs_lseek(info.args[0], info.args[1], info.args[2]);
     tracee_set_rax(pid, ret);
     info.rval = ret;
@@ -466,6 +529,8 @@ int handle_lseek(pid_t pid, syscall_info &info) {
 }
 
 int handle_stat(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_vfs_statat(AT_FDCWD, (const char *)info.args[0], (struct stat *)info.args[1],
         info.nr == SYS_lstat ? AT_SYMLINK_NOFOLLOW : 0);
     tracee_set_rax(pid, ret);
@@ -474,6 +539,8 @@ int handle_stat(pid_t pid, syscall_info &info) {
 }
 
 int handle_fstat(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_fstat(info.args[0], (struct stat *)info.args[1]);
     tracee_set_rax(pid, ret);
     info.rval = ret;
@@ -481,6 +548,8 @@ int handle_fstat(pid_t pid, syscall_info &info) {
 }
 
 int handle_chdir(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_chdir((const char *)info.args[0]);
     tracee_set_rax(pid, ret);
     info.rval = ret;
@@ -488,6 +557,8 @@ int handle_chdir(pid_t pid, syscall_info &info) {
 }
 
 int handle_pipe(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     int pipefd[2];
     long ret = emu_pipe(pipefd, info.nr == SYS_pipe2 ? info.args[1] : 0);
     if (ret == 0) {
@@ -520,6 +591,8 @@ int handle_madvise(pid_t pid, syscall_info &info) {
 }
 
 int handle_fsync(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_fsync(info.args[0]);
     tracee_set_rax(pid, ret);
     info.rval = ret;
@@ -527,6 +600,8 @@ int handle_fsync(pid_t pid, syscall_info &info) {
 }
 
 int handle_fdatasync(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_fdatasync(info.args[0]);
     tracee_set_rax(pid, ret);
     info.rval = ret;
@@ -534,6 +609,8 @@ int handle_fdatasync(pid_t pid, syscall_info &info) {
 }
 
 int handle_fcntl(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     long ret = emu_fcntl(info.args[0], info.args[1], info.args[2]);
     tracee_set_rax(pid, ret);
     info.rval = ret;
@@ -541,15 +618,21 @@ int handle_fcntl(pid_t pid, syscall_info &info) {
 }
 
 int handle_ioctl(pid_t pid, syscall_info& info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result=emu_ioctl(info.args[0],info.args[1],(void*)info.args[2]);
     tracee_set_rax(pid,result);info.rval=result;return CKPT_YES;
 }
 
 int handle_statat(pid_t pid, syscall_info& info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result=emu_vfs_statat(info.args[0],(const char*)info.args[1],(struct stat*)info.args[2],info.args[3]);
     tracee_set_rax(pid,result);info.rval=result;return CKPT_NO;
 }
 int handle_getcwd(pid_t pid, syscall_info& info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     const long result=emu_getcwd((char*)info.args[0],info.args[1]);
     tracee_set_rax(pid,result);info.rval=result;return CKPT_NO;
 }
@@ -742,6 +825,8 @@ namespace handlers {
 namespace misc {
 
 int handle_uname(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
     struct utsname value{};
     // Report a fixed virtual x86-64 Linux identity. Runtime probes such as
     // libuv's kernel feature checks then behave identically on every host and

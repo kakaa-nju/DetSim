@@ -560,6 +560,14 @@ struct {
  */
 ```
 
+除 `recvfrom` 与 `gettimeofday` 外，目前支持作为选择点的系统调用都需要导出对应的 `choose_<syscall>`：`clock_gettime`、`clock_getres`、`time`、`uname`、`getrandom`、`sysinfo`、`sched_getaffinity`，进程/信号/资源限制类 `rt_sigaction`、`setitimer`、`getitimer`、`umask`、`getrlimit`、`prlimit64`、`prctl`，套接字类 `sendto`、`socket`、`connect`、`bind`、`listen`、`accept`、`accept4`、`setsockopt`、`getsockopt`、`getsockname`、`getpeername`，以及文件系统/描述符类调用 `read`、`write`、`writev`、`pread64`、`pwrite64`、`pwritev`、`open`、`openat`、`close`、`lseek`、`stat`、`fstat`、`lstat`、`newfstatat`、`statx`、`chdir`、`getcwd`、`readlink`、`readlinkat`、`getdents64`、`access`、`faccessat`、`faccessat2`、`unlink`、`unlinkat`、`rename`、`renameat`、`renameat2`、`mkdir`、`mkdirat`、`rmdir`、`ftruncate`、`fallocate`、`fadvise64`、`fsync`、`fdatasync`、`fcntl`、`ioctl`、`flock`、`memfd_create`、`pipe`、`pipe2`、`eventfd`、`eventfd2`。
+
+文件系统类调用共用 `choose_out` 语义：返回 `nullptr` 保持 DetSim 的默认模型；返回非空 `choose_out` 时不再执行默认处理器，`rval` 作为系统调用返回值，`len[i]` 非零的 `args[i]` 会被写回 guest 第 i 个系统调用参数指向的地址。因此 `rval = -errno` 可以注入失败（例如 `write` 返回 `-ENOSPC` 时偏移和文件内容都不变），也可以利用 `args[i]/len[i]` 合成输出：`read`/`pread64` 的缓冲区在 `args[1]`，`stat`/`fstat`/`lstat` 的 `struct stat` 在 `args[1]`，`newfstatat` 在 `args[2]`，`statx` 在 `args[4]`，`getcwd` 在 `args[0]`，`readlink` 在 `args[1]`，`readlinkat` 在 `args[2]`，`getdents64` 在 `args[1]`。
+
+会分配新描述符的调用（`open`、`openat`、`pipe`、`pipe2`、`eventfd`、`eventfd2`、`memfd_create`、`socket`、`accept`、`accept4`）只有默认模型会维护 DetSim 的文件描述符表，所以非空分支应只用于注入失败（`rval = -errno`），正常成功路径返回 `nullptr`。`read`/`write`/`accept`/`accept4` 的非空分支仍经过 pending I/O 判定：在阻塞描述符上返回 `-EAGAIN` 会像默认模型一样挂起等待。
+
+进程/系统信息类调用同样可以通过 `args[i]/len[i]` 合成输出：`time`/`uname` 在 `args[0]`，`getrlimit`/`getitimer` 在 `args[1]`，`setitimer`/`rt_sigaction` 的旧值在 `args[2]`，`prlimit64` 在 `args[3]`；`getsockopt` 的输出在 `args[3]`/`args[4]`，`getsockname`/`getpeername` 在 `args[1]`/`args[2]`。`poll`/`epoll_wait`/`futex`/`nanosleep`/`clock_nanosleep`/`pselect6`、线程生命周期调用和 `mmap`/`munmap` 仍不是选择点。
+
 #### 自动模式
 
 实现于 `exec_cont()` 函数。

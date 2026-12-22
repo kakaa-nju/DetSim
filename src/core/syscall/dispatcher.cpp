@@ -12,6 +12,7 @@
 #include "thread_manager.h"
 #include "engine/thread_pool.h"
 #include "sync/futexstate.h"
+#include "net/emu.h"
 #include "process/process_state.h"
 #include <cassert>
 #include <cstring>
@@ -435,11 +436,17 @@ int SyscallDispatcher::on_exit(pid_t pid, syscall_info& info)
             return handle_fs_exit(pid, info);
 
         case SYS_unlink: case SYS_unlinkat:
+            if (auto chosen = emu_choose_result(pid, info)) {
+                info.rval = *chosen; tracee_set_rax(pid, info.rval); return CKPT_YES;
+            }
             info.rval=emu_vfs_unlinkat(info.nr==SYS_unlink?AT_FDCWD:static_cast<int>(info.args[0]),
                 reinterpret_cast<const char*>(info.args[info.nr==SYS_unlink?0:1]),
                 info.nr==SYS_unlink?0:static_cast<unsigned>(info.args[2]));
             tracee_set_rax(pid,info.rval);return CKPT_YES;
         case SYS_rename: case SYS_renameat: case SYS_renameat2:
+            if (auto chosen = emu_choose_result(pid, info)) {
+                info.rval = *chosen; tracee_set_rax(pid, info.rval); return CKPT_YES;
+            }
             info.rval=emu_vfs_renameat2(info.nr==SYS_rename?AT_FDCWD:static_cast<int>(info.args[0]),
                 reinterpret_cast<const char*>(info.args[info.nr==SYS_rename?0:1]),
                 info.nr==SYS_rename?AT_FDCWD:static_cast<int>(info.args[2]),
@@ -448,6 +455,9 @@ int SyscallDispatcher::on_exit(pid_t pid, syscall_info& info)
             tracee_set_rax(pid,info.rval);return CKPT_YES;
 
         case SYS_ftruncate:
+            if (auto chosen = emu_choose_result(pid, info)) {
+                info.rval = *chosen; tracee_set_rax(pid, info.rval); return CKPT_YES;
+            }
             info.rval=emu_ftruncate(static_cast<int>(info.args[0]),static_cast<int64_t>(info.args[1]));
             tracee_set_rax(pid,info.rval);return CKPT_YES;
 

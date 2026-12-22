@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <optional>
+#include <sys/types.h>
 #include <sys/time.h>
 
 struct syscall_info;
@@ -70,9 +72,16 @@ extern choose_func choose_syswhat[450];
  * syscall. Configuring a choice point for an unsupported syscall is rejected. */
 bool emu_syscall_choice_supported(int nr);
 
-/* True when the default result of this syscall is produced by
- * emu_process_syscall(), so a plugin outcome can safely override it. */
+/* True when a configured choice point for this syscall must also export a
+ * choose_<syscall> handler (every supported syscall except the two special
+ * cases gettimeofday and recvfrom). */
 bool emu_syscall_uses_generic_choice(int nr);
+
+/* Ask the configured choose_<syscall> handler for the active choice point.
+ * Returns the materialized outcome when the handler supplied one; nothing when
+ * no choice point is active, no handler is loaded, or the handler returned
+ * nullptr to keep detsim's own default result. */
+std::optional<long> emu_choose_result(pid_t pid, const syscall_info &info);
 
 /* Apply a user-provided value branch: write each non-zero len[i] buffer to the
  * guest address in syscall argument i and return the branch's rval. */

@@ -9,45 +9,128 @@
 int choose_many[450] = {};
 choose_func choose_syswhat[450] = {};
 
-/* Syscalls whose outcome detsim can materialize today. Candidate-class calls
- * (recvfrom) and the special gettimeofday path are listed separately from the
- * value-class models and read(2), which is modelled by handle_read(). */
+/* Syscalls whose outcome detsim can materialize today.
+ *
+ * Candidate-class recvfrom and the special gettimeofday path keep their own
+ * handling. Value-class process syscalls are materialized inside their models,
+ * read/write go through the I/O handlers (so pending-I/O semantics still
+ * apply), and the filesystem calls let a ChooseFunc branch replace the whole
+ * result after the default model would have run. */
 bool emu_syscall_choice_supported(int nr)
 {
   switch (nr)
   {
+    /* candidate enumeration / special clock path */
     case SYS_gettimeofday:
     case SYS_recvfrom:
-    case SYS_read:
+    /* value-class process information */
     case SYS_clock_gettime:
     case SYS_clock_getres:
+    case SYS_time:
     case SYS_getrandom:
     case SYS_sysinfo:
     case SYS_sched_getaffinity:
+    case SYS_uname:
+    /* process, signal and resource-limit state */
+    case SYS_rt_sigaction:
+    case SYS_setitimer:
+    case SYS_getitimer:
+    case SYS_umask:
+    case SYS_getrlimit:
+    case SYS_prlimit64:
+    case SYS_prctl:
+    /* socket setup, sends and option queries */
+    case SYS_sendto:
+    case SYS_socket:
+    case SYS_connect:
+    case SYS_bind:
+    case SYS_listen:
+    case SYS_accept:
+    case SYS_accept4:
+    case SYS_setsockopt:
+    case SYS_getsockopt:
+    case SYS_getsockname:
+    case SYS_getpeername:
+    /* filesystem and descriptor calls */
+    case SYS_read:
+    case SYS_write:
+    case SYS_writev:
+    case SYS_pread64:
+    case SYS_pwrite64:
+    case SYS_pwritev:
+    case SYS_open:
+    case SYS_openat:
+    case SYS_close:
+    case SYS_lseek:
+    case SYS_stat:
+    case SYS_fstat:
+    case SYS_lstat:
+    case SYS_newfstatat:
+    case SYS_statx:
+    case SYS_chdir:
+    case SYS_getcwd:
+    case SYS_readlink:
+    case SYS_readlinkat:
+    case SYS_getdents64:
+    case SYS_access:
+    case SYS_faccessat:
+    case SYS_faccessat2:
+    case SYS_unlink:
+    case SYS_unlinkat:
+    case SYS_rename:
+    case SYS_renameat:
+    case SYS_renameat2:
+    case SYS_mkdir:
+    case SYS_mkdirat:
+    case SYS_rmdir:
+    case SYS_ftruncate:
+    case SYS_fallocate:
+    case SYS_fadvise64:
+    case SYS_fsync:
+    case SYS_fdatasync:
+    case SYS_fcntl:
+    case SYS_ioctl:
+    case SYS_flock:
+    case SYS_memfd_create:
+    case SYS_pipe:
+    case SYS_pipe2:
+    case SYS_eventfd:
+    case SYS_eventfd2:
       return true;
     default:
       return false;
   }
 }
 
-/* Value-class syscalls whose default result is produced by their own model
- * (emu_process_syscall(), or handle_read() for read(2)), so a ChooseFunc branch
- * may replace it whole. analyze_choose() uses this to demand a choose_ handler
- * for a choice point. */
+/* Every supported syscall except the two special cases requires a choose_
+ * handler: recvfrom owns its candidate enumeration and gettimeofday has a
+ * default time-stepping branch of its own. analyze_choose() uses this to
+ * reject a configured choice point that has no way to branch. */
 bool emu_syscall_uses_generic_choice(int nr)
 {
-  switch (nr)
-  {
-    case SYS_read:
-    case SYS_clock_gettime:
-    case SYS_clock_getres:
-    case SYS_getrandom:
-    case SYS_sysinfo:
-    case SYS_sched_getaffinity:
-      return true;
-    default:
-      return false;
-  }
+  return emu_syscall_choice_supported(nr) &&
+         nr != SYS_gettimeofday && nr != SYS_recvfrom;
+}
+
+std::optional<long> emu_choose_result(pid_t pid, const syscall_info &info)
+{
+  if (ptmc_state.n_choose <= 0 || info.nr < 0 || info.nr >= 450)
+    return std::nullopt;
+  choose_func handler = choose_syswhat[info.nr];
+  if (!handler)
+    return std::nullopt;
+  uint64_t args[6];
+  for (int i = 0; i < 6; ++i)
+    args[i] = static_cast<uint64_t>(info.args[i]);
+  const int node = ptmc_state.cursor;
+  choose_in in(info.nr, static_cast<int>(pid), node, args,
+               ptmc_state.time[node]);
+  choose_out *out = handler(static_cast<int>(pid), ptmc_state.choose, in);
+  if (!out)
+    return std::nullopt;
+  const long result = emu_apply_choose_out(static_cast<int>(pid), info, *out);
+  delete out;
+  return result;
 }
 
 long emu_apply_choose_out(int pid, const syscall_info &info, const choose_out &out)

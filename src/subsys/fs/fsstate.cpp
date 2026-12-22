@@ -555,8 +555,11 @@ int FileSystemState::resolve_path_checked(int dirfd, const std::string& path, st
     const auto parent = filesystem.find(current);
     if (parent == filesystem.end()) return -ENOENT;
     if (!S_ISDIR(parent->second.metadata.st_mode)) return -ENOTDIR;
-    if (check_search && (parent->second.metadata.st_mode & 0111) != 0111)
-      throw std::runtime_error("VFS search permission requires captured credentials: " + current);
+    // The model has one fixed identity: the owner-class execute bit decides
+    // whether a directory may be searched. Denial is a normal EACCES, never a
+    // tracer error.
+    if (check_search && !(parent->second.metadata.st_mode & S_IXUSR))
+      return -EACCES;
     // On open(O_CREAT), a final name followed by / fails after searching
     // its parent, even if that name is a missing file or a looping link.
     if (creating && pending.size() == 2 && pending.back().empty()) return -EISDIR;
@@ -860,8 +863,10 @@ int FileSystemState::do_ftruncate(int fd, int64_t length)
   const auto opened = open_files.find(fd);
   if (opened == open_files.end()) throw std::runtime_error("Truncated descriptor has no file payload");
   auto& node = filesystem.at(opened->second.path);
-  if (!S_ISREG(node.metadata.st_mode) ||
-      (fd_manager_->get_status_flags(fd) & O_ACCMODE) == O_RDONLY) return -EINVAL;
+  // Linux: EINVAL for a non-regular file (including a directory), EBADF when
+  // the regular file was opened read-only.
+  if (!S_ISREG(node.metadata.st_mode)) return -EINVAL;
+  if ((fd_manager_->get_status_flags(fd) & O_ACCMODE) == O_RDONLY) return -EBADF;
   require_unmapped_file(opened->second.path);
   const uint64_t size = static_cast<uint64_t>(length);
   if (size > node.content.size() && size - node.content.size() > maximum_dense_growth)
@@ -898,18 +903,31 @@ int FileSystemState::do_close(int fd)
 
 off_t FileSystemState::do_lseek(int fd, off_t offset, int whence)
 {
-  auto it = open_files.find(fd);
-  if (it == open_files.end())
-  {
-    return -EBADF;
-  }
-
   if (!fd_manager_ || !fd_manager_->is_allocated(fd))
     return -EBADF;
 
+  const FdType type = fd_manager_->get_fd_type(fd);
+  auto it = open_files.find(fd);
+  if (it == open_files.end())
+  {
+    // POSIX: pipes/FIFOs and sockets are not seekable. Linux anon-inode
+    // descriptors (eventfd, epoll) use noop_llseek and return 0.
+    switch (type)
+    {
+      case FdType::PIPE:
+      case FdType::SOCKET:
+        return -ESPIPE;
+      case FdType::EVENTFD:
+      case FdType::EPOLL:
+        return 0;
+      default:
+        return -EBADF;
+    }
+  }
+
   OpenFileDescription &ofd = it->second;
   VFSNode &node = filesystem.at(ofd.path);
-  if (fd_manager_->get_fd_type(fd) == FdType::STDIO)
+  if (type == FdType::STDIO)
     return -ESPIPE;
   off_t new_offset;
 
@@ -967,7 +985,6 @@ void FileSystemState::validate_inode_state() const
 static int leaf_unlink_flags(unsigned flags)
 {
   if (flags & ~unsigned(AT_REMOVEDIR)) return -EINVAL;
-  if (flags) throw std::runtime_error("Directory removal is unsupported");
   return 0;
 }
 
@@ -1027,6 +1044,8 @@ void FileSystemState::require_namespace_mutable(const std::string& path) const
 int FileSystemState::do_unlinkat(int dirfd, const std::string& input, unsigned flags)
 {
   const int flag_error = leaf_unlink_flags(flags);if (flag_error) return flag_error;
+  // POSIX unlinkat(AT_REMOVEDIR) is rmdir(2) for the same directory entry.
+  if (flags & AT_REMOVEDIR) return do_rmdir(dirfd, input);
   NamespaceLeaf leaf;
   const int error = resolve_namespace_leaf(dirfd, input, leaf);if (error) return error;
   if (leaf.kind != NamespaceLeaf::Kind::Normal) return -EISDIR;
@@ -1131,9 +1150,11 @@ int FileSystemState::do_rmdir(int dirfd, const std::string& input)
   NamespaceLeaf leaf;
   const int error = resolve_namespace_leaf(dirfd, input, leaf);
   if (error) return error;
-  if (leaf.kind != NamespaceLeaf::Kind::Normal) return -EINVAL;
+  // Linux: rmdir("/") is EBUSY, rmdir(".") EINVAL, rmdir("..") ENOTEMPTY.
+  if (leaf.kind == NamespaceLeaf::Kind::Root) return -EBUSY;
+  if (leaf.kind == NamespaceLeaf::Kind::Dot) return -EINVAL;
+  if (leaf.kind == NamespaceLeaf::Kind::DotDot) return -ENOTEMPTY;
   if (leaf.name.size() > NAME_MAX) return -ENAMETOOLONG;
-  if (!leaf.trailing_slash && leaf.name == "/") return -EBUSY;
   auto node = filesystem.find(leaf.path);
   if (node == filesystem.end()) return -ENOENT;
   if (!S_ISDIR(node->second.metadata.st_mode)) return -ENOTDIR;
@@ -1204,10 +1225,17 @@ static void copy_vfs_stat(const VFSNode& node, uint64_t inode, struct stat* stat
   memcpy(statbuf, &node.metadata, sizeof(struct stat));
 #else
   // Minimal mode retains size, mode and precise semantic modification time.
+  // Synthesize the structural fields POSIX callers commonly inspect: a
+  // directory has at least its "." entry (nlink 2), a regular file or symlink
+  // has one link, and block counts follow the fixed 4 KiB block profile.
   memset(statbuf, 0, sizeof(struct stat));
   statbuf->st_size = node.metadata.st_size;
   statbuf->st_mode = node.metadata.st_mode;
   statbuf->st_mtim = node.metadata.st_mtim;
+  statbuf->st_nlink = S_ISDIR(node.metadata.st_mode) ? 2 : 1;
+  statbuf->st_blksize = 4096;
+  statbuf->st_blocks = static_cast<blkcnt_t>(
+      (static_cast<uint64_t>(node.metadata.st_size) + 511) / 512);
 #endif
   statbuf->st_ino = inode;
 }
@@ -1873,17 +1901,17 @@ long FileSystemState::do_access(int dirfd, const std::string& input, int mode, i
       (flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))) return -EINVAL;
   /* Permission checks use the captured VFS permission bits only. Every modeled
    * tracee runs as one fixed effective identity, so the owner-class bits decide
-   * R/W/X for the model; guest credentials remain outside this closure. */
-  const auto permission_mode = [this, mode](const std::string &path) -> mode_t {
+   * R/W/X for the model; guest credentials remain outside this closure. The
+   * virtual filesystem is writable where those bits allow it (guest-created
+   * regular files are not special-cased as read-only). */
+  const auto permission_mode = [this](const std::string &path) -> mode_t {
     const auto node = filesystem.find(path);
     if (node == filesystem.end()) return 0;
     const mode_t bits = node->second.metadata.st_mode;
-    if (!S_ISDIR(bits) && (mode & W_OK))
-      return 0; // Read-only virtual storage: only directories are modeled writable.
     mode_t allowed = 0;
-    if (bits & S_IREAD) allowed |= R_OK;
-    if (bits & S_IWRITE) allowed |= W_OK;
-    if (bits & S_IEXEC) allowed |= X_OK;
+    if (bits & S_IRUSR) allowed |= R_OK;
+    if (bits & S_IWUSR) allowed |= W_OK;
+    if (bits & S_IXUSR) allowed |= X_OK;
     return allowed;
   };
   std::string path = input;
@@ -1892,8 +1920,12 @@ long FileSystemState::do_access(int dirfd, const std::string& input, int mode, i
     else {
       if (!fd_manager_ || !fd_manager_->is_allocated(dirfd)) return -EBADF;
       const auto opened = open_files.find(dirfd);
-      if (opened == open_files.end())
-        throw std::runtime_error("VFS empty access on non-file descriptor is not modeled");
+      if (opened == open_files.end()) {
+        // Empty-path access on a socket/pipe/eventfd/epoll descriptor checks
+        // that descriptor's inode; the virtual profile models it as 0600.
+        if (mode == F_OK) return 0;
+        return (mode & ~(R_OK | W_OK)) ? -EACCES : 0;
+      }
       path = opened->second.path;
     }
   }

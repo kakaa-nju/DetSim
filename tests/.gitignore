@@ -7,6 +7,16 @@ exception/sigabrt
 exception/sigsegv
 expr_test/expr_test
 fs/fs
+fs_choice/fs_choice
+fs_choice/choose.so
+fs_choice/memory
+fs_choice/sstate
+fs_choice/.check-*
+sys_choice/sys_choice
+sys_choice/choose.so
+sys_choice/memory
+sys_choice/sstate
+sys_choice/.check-*
 hello/hello
 interrupt/interrupt
 loop/loop

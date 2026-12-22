@@ -79,5 +79,24 @@ int main(void) {
   if (rmdir(dir) != -1 || errno != ENOTEMPTY) return finish(25);
   if (unlink(file) != 0) return finish(26);
   if (rmdir(dir) != 0) return finish(27);
+
+  /* POSIX edge checks: pipes are not seekable, ftruncate on a read-only
+     regular descriptor is EBADF, and removing "/" is EBUSY. */
+  int pfd[2];
+  if (pipe(pfd) != 0) return finish(28);
+  errno = 0;
+  if (lseek(pfd[0], 0, SEEK_SET) != -1 || errno != ESPIPE) return finish(29);
+  if (close(pfd[0]) != 0 || close(pfd[1]) != 0) return finish(30);
+
+  int rofd = open("/rotest", O_RDWR | O_CREAT | O_TRUNC, 0600);
+  if (rofd < 0 || write(rofd, "x", 1) != 1 || close(rofd) != 0) return finish(31);
+  rofd = open("/rotest", O_RDONLY);
+  if (rofd < 0) return finish(32);
+  errno = 0;
+  if (ftruncate(rofd, 0) != -1 || errno != EBADF) return finish(33);
+  if (close(rofd) != 0 || unlink("/rotest") != 0) return finish(34);
+
+  errno = 0;
+  if (rmdir("/") != -1 || errno != EBUSY) return finish(35);
   return finish(0);
 }
