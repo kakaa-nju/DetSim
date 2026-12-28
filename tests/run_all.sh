@@ -46,7 +46,7 @@ say() { printf '%s\n' "$*"; }
 fail() { say "FAIL: $*" >&2; failed=$((failed + 1)); }
 
 # ---------------------------------------------------------------- dedicated --
-DEDICATED="snapshot_repro symbol_relocation userstate fs_choice sys_choice"
+DEDICATED="snapshot_repro symbol_relocation userstate fs_choice sys_choice fault_budget_caller por_reduction guided_search mt_canonical crash_restart"
 
 # ------------------------------------------------------------------- helpers --
 json_nodes() {
@@ -132,13 +132,18 @@ generic_json=()
 for f in "$root"/tests/*/*.json; do
     [ -f "$f" ] || continue
     case "$(basename "$(dirname "$f")")" in
-        snapshot_repro|symbol_relocation|userstate) continue ;;
+        snapshot_repro|symbol_relocation|userstate|fault_budget_caller|por_reduction|guided_search|mt_canonical|crash_restart) continue ;;
     esac
     case "$f" in *_violation.json) continue ;; esac
     generic_json+=("$f")
 done
 for f in "$root"/examples/raft/*.json "$root"/examples/redisraft/*.json; do
-    [ -f "$f" ] && generic_json+=("$f")
+    [ -f "$f" ] || continue
+    case "$f" in
+        "$root"/examples/redisraft/*)
+            [ -f "$root/examples/redisraft/raft/Makefile" ] || continue ;;
+    esac
+    generic_json+=("$f")
 done
 
 if [ "$build" = 1 ]; then
@@ -156,6 +161,10 @@ if [ "$build" = 1 ]; then
             { say "FAIL: fixture build in ${d#$root/}" >&2; tail -5 "$work/build_fixture.log" >&2; exit 1; }
     done
     for d in "$root/examples/raft" "$root/examples/redisraft"; do
+        if [ ! -f "$d/raft/Makefile" ]; then
+            say "skip  ${d#$root/} (raft/Makefile absent)"
+            continue
+        fi
         make -C "$d" raft plugins >"$work/build_example.log" 2>&1 ||
             { say "FAIL: build in ${d#$root/}" >&2; tail -5 "$work/build_example.log" >&2; exit 1; }
     done
