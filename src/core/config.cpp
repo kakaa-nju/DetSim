@@ -216,10 +216,12 @@ static void parse_user_plugins(const json &cfg, const fs::path &cfg_dir)
   const std::string check = optional("UserCheck");
   const std::string state = optional("UserState");
   const std::string choose = optional("ChooseFunc");
+  const std::string abstract = optional("AbstractState");
   const std::string directory = cfg_dir.string();
   detsim::user_plugin::configure(check.empty() ? nullptr : check.c_str(),
       state.empty() ? nullptr : state.c_str(),
-      choose.empty() ? nullptr : choose.c_str(), directory.c_str());
+      choose.empty() ? nullptr : choose.c_str(), directory.c_str(),
+      abstract.empty() ? nullptr : abstract.c_str());
   const std::string legacy = cfg.value("Plugins", json::array()).empty() ? "" : "Plugins";
   if (!legacy.empty())
     LOG_WARN("Plugins entries use the internal plugin ABI and are not loaded by this build");
@@ -447,6 +449,9 @@ void read_config(const char *cfg_file)
    * enumerated choices and the properties observed on each state. */
   model["user_plugins"] = cfg.value("UserCheck", std::string{}) + "|" +
       cfg.value("UserState", std::string{}) + "|" + cfg.value("ChooseFunc", std::string{});
+  const std::string abstract_plugin = cfg.value("AbstractState", std::string{});
+  if (!abstract_plugin.empty())
+    model["abstract_plugin"] = abstract_plugin;
   model["runtime"] = detsim::runtime_profile_identity();
   model["search"] = detsim::search::search_config_identity();
   const auto canonical = model.dump();

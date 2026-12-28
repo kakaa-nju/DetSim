@@ -56,6 +56,16 @@ int exec_dfs(int depth);
 /* Perform random search from current state */
 int exec_rand(int depth);
 
+/* Perform novelty-guided priority search from current state */
+int exec_guided(int max_depth, size_t max_states = 0);
+
+/* Perform probabilistic concurrency testing (PCT) from current state */
+int exec_pct(int depth, int bug_depth, int runs = 10, uint64_t seed = 1);
+
+/* Perform two-stage hybrid search (PCT waypoints + bounded BFS) */
+int exec_hybrid(int walk_depth, int bug_depth, int walks, int bfs_depth,
+                size_t max_waypoints = 16, uint64_t seed = 1);
+
 /* Load a saved state by hash */
 void load(hash_type hash);
 

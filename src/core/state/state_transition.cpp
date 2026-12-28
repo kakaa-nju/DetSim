@@ -515,6 +515,9 @@ TransitionResult state_transition(const sys_state &source_state,
     const detsim::profile::DetailScope user_state_scope(detsim::profile::kUserStateCapture);
     result.new_state.capture_user_state();
   }
+  result.new_state.abstract_hash =
+      detsim::user_plugin::compute_abstract_state(result.new_state);
+  result.new_state.has_abstract_hash = true;
   // Property result, fault accounting, and user state are committed with the
   // product-state identity.
   result.new_state.property_failed = result.property_violation;
@@ -1116,6 +1119,9 @@ int state_initialization()
    * handover, so they are evaluated from the first transition onwards. */
   std::vector<std::string> failures;
   first_state.capture_user_state();
+  first_state.abstract_hash =
+      detsim::user_plugin::compute_abstract_state(first_state);
+  first_state.has_abstract_hash = true;
   first_state.property_failed = false;
   first_state.commit_metadata();
   ptmc_state.running_state = first_state;

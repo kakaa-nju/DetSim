@@ -8,6 +8,7 @@
 #include "worker.h"
 #include "search_config.h"
 #include "config.h"
+#include "user_plugin.h"
 #include "monitor.h"
 #include "runtime_profile.h"
 #include "state/sysstate_store.h"
@@ -28,6 +29,7 @@
 #include <stdexcept>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <fcntl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -311,7 +313,25 @@ Report run_parallel(const sys_state& root, const Options& options) {
         fs::permissions(executable, fs::perms::owner_read | fs::perms::owner_exec);
         journal = std::make_unique<Journal>(base / "journal.jsonl");
         journal->write({{"event","bootstrap_environment"},{"changed_names",environment_change_names()}});
-        frontier = std::make_unique<Frontier>(options.depth, options.policy, options.priority);
+        std::unordered_map<StateKey, uint64_t> state_abs;
+        std::unordered_map<uint64_t, uint64_t> abs_hits;
+        const auto record_abs = [&](const sys_state& st) {
+            const uint64_t abs = st.has_abstract_hash
+                ? st.abstract_hash
+                : detsim::user_plugin::compute_abstract_state(st);
+            const auto [it, inserted] = state_abs.emplace(st.ss_hash, abs);
+            if (inserted) ++abs_hits[abs];
+        };
+        Frontier::Priority priority_fn = options.priority;
+        if (options.policy == Policy::Priority && !priority_fn) {
+            priority_fn = [&](StateKey key, uint64_t depth) -> int64_t {
+                const auto it = state_abs.find(key);
+                const uint64_t hits = (it == state_abs.end()) ? 0 : abs_hits[it->second];
+                return static_cast<int64_t>(std::min<uint64_t>(hits, 1'000'000)) * 1024 +
+                       static_cast<int64_t>(std::min<uint64_t>(depth, 1023));
+            };
+        }
+        frontier = std::make_unique<Frontier>(options.depth, options.policy, std::move(priority_fn));
         // Validate/export once before launching; per-task transport reads saved
         // state, never coordinator live memory or current UI bindings.
         if (options.storage == Options::Storage::Shared) {
@@ -322,6 +342,7 @@ Report run_parallel(const sys_state& root, const Options& options) {
             snapshot::publish_shared_state(root.ss_hash, *pool);
         } else (void)snapshot::export_bundle(root.ss_hash);
         remember_roots(root);
+        record_abs(root);
         frontier->admit(root.ss_hash);
         Subreaper subreaper;
         std::vector<std::unique_ptr<Worker>> workers;
@@ -509,6 +530,7 @@ Report run_parallel(const sys_state& root, const Options& options) {
                                              : snapshot::import_bundle(edge->bundle, root.model_identity);
                     require(edge->property_violation == target.property_failed, "Worker property result differs from saved state");
                     remember_roots(target);
+                    record_abs(target);
                     worker.channel->confirm_objects();
                     if (edge->property_violation) worker.violation = edge->target;
                     worker.successors.push_back(edge->target); ++report.attempted_edges;
@@ -585,6 +607,7 @@ Report run_parallel(const sys_state& root, const Options& options) {
         // coordinator's running tracees and selected saved state remain intact.
         if (violation) for (const auto& worker : workers) frontier->worker_lost(worker->id);
         for (const auto& worker : workers) transport_report(*worker, *journal);
+        report.unique_abstract_states = abs_hits.size();
         workers.clear();
         subreaper.cleanup();
         check_interrupted();
@@ -610,6 +633,7 @@ Report run_parallel(const sys_state& root, const Options& options) {
                 journal->write({{"event","node"},{"state",key},{"depth",node.depth},{"phase",phase_name(node.phase)}});
             journal->write({{"event","summary"},{"worker_locality",roots_locality ? "roots" : "none"},{"status",static_cast<int>(report.status)},{"nodes",report.nodes},
                            {"edges",report.edges},{"attempted_edges",report.attempted_edges},{"retries",report.retries},{"elapsed_seconds",report.elapsed_seconds},
+                           {"unique_abstract_states",report.unique_abstract_states},
                            {"error",report.error},{"violation",report.property_violation},
                            {"locality_requests",locality_requests},{"locality_candidates",locality_candidates},
                            {"locality_original_overlap",locality_original_overlap},{"locality_selected_overlap",locality_selected_overlap},

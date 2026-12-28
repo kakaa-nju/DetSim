@@ -179,6 +179,9 @@ static CommandEntry cmd_table[] = {
     {"bfs", "Perform breadth-first search from current state [--quiet]", cmd_bfs},
     {"dfs", "Perform depth-first search from current state <depth> [--quiet]", cmd_dfs},
     {"rand", "Perform random search from current state <depth> [--quiet]", cmd_rand},
+    {"guided", "Perform novelty-guided priority search [depth] [--max-states N] [--quiet]", cmd_guided},
+    {"pct", "Perform PCT walk search <depth> <bug_depth> [runs] [--seed S] [--quiet]", cmd_pct},
+    {"hybrid", "Two-stage PCT + BFS search <walk_depth> <bug_depth> <walks> <bfs_depth> [--max-waypoints W] [--seed S] [--quiet]", cmd_hybrid},
     {"q", "Exit ptraceMC", cmd_q},
     {"si", "Step selected actor [NONNEGATIVE_CHOICE|timeout]", cmd_si},
     {"sw", "Switch control focus on the n-th process", cmd_sw},
@@ -186,7 +189,7 @@ static CommandEntry cmd_table[] = {
     {"pending", "List blocked/ready syscalls, deadlines and runnable actors", cmd_pending},
     {"inspect", "Print saved process/thread/resource JSON (inspect [PROCESS])", cmd_inspect},
     {"plugins", "List loaded user plugins and current plugin shadow bytes", cmd_plugins},
-    {"parallel", "Explore a shared frontier (parallel <N> <depth> --strategy dfs|bfs)", cmd_parallel},
+    {"parallel", "Explore a shared frontier (parallel <N> <depth> --strategy dfs|bfs|priority)", cmd_parallel},
     {"tree", "Print recorded search edges (source target process choice thread)", cmd_tree},
     {"load", "Load state of given StateHash", cmd_load},
     {"info", "Display current state history", cmd_info},
@@ -491,7 +494,7 @@ int cmd_tree(char *args) {
 
 int cmd_parallel(char *args) {
     using namespace detsim::search;
-    const char *usage = "Usage: parallel <workers 1..32> <depth> [--strategy dfs|bfs] [--storage shared|durable] [--worker-placement none|same-cpu] [--worker-locality none|roots] [--retries N] [--timeout-ms N]\n";
+    const char *usage = "Usage: parallel <workers 1..32> <depth> [--strategy dfs|bfs|priority] [--storage shared|durable] [--worker-placement none|same-cpu] [--worker-locality none|roots] [--retries N] [--timeout-ms N]\n";
     std::istringstream input(args ? args : "");
     Options options;
     auto number = [](const std::string& text, uint64_t& value) {
@@ -511,8 +514,9 @@ int cmd_parallel(char *args) {
         const auto equals = flag.find('=');
         if (equals != std::string::npos) { value = flag.substr(equals + 1); flag.resize(equals); }
         else if (!(input >> value)) { detsim::ui::ui_printf("%s", usage); return 1; }
-        if (flag == "--strategy" && (value == "dfs" || value == "bfs")) {
-            options.policy = value == "dfs" ? Policy::Dfs : Policy::Bfs;
+        if (flag == "--strategy" && (value == "dfs" || value == "bfs" || value == "priority")) {
+            options.policy = value == "dfs" ? Policy::Dfs :
+                             value == "bfs" ? Policy::Bfs : Policy::Priority;
         } else if (flag == "--storage" && (value == "shared" || value == "durable")) {
             options.storage = value == "shared" ? Options::Storage::Shared : Options::Storage::Durable;
         } else if (flag == "--worker-placement" && (value == "none" || value == "same-cpu")) {
@@ -533,8 +537,11 @@ int cmd_parallel(char *args) {
         case ParallelStatus::Violation: status = "violation"; break;
         case ParallelStatus::Failed: break;
     }
+    const char *strategy_name = options.policy == Policy::Dfs ? "dfs" :
+                                options.policy == Policy::Bfs ? "bfs" : "priority";
     nlohmann::json receipt = {{"schema", 1}, {"status", status}, {"workers", options.workers},
-        {"strategy", options.policy == Policy::Dfs ? "dfs" : "bfs"}, {"depth", options.depth},
+        {"strategy", strategy_name}, {"depth", options.depth},
+        {"unique_abstract_states", report.unique_abstract_states},
         {"nodes", report.nodes}, {"edges", report.edges}, {"attempted_edges", report.attempted_edges}, {"retries", report.retries},
         {"leases", report.frontier.leased}, {"expansions", report.frontier.committed},
         {"duplicates", report.frontier.duplicates}, {"seconds", report.elapsed_seconds},
@@ -724,6 +731,158 @@ int cmd_rand(char *args) {
     }
     SearchDisplayScope display(quiet);
     return exec_rand(depth);
+}
+
+int cmd_guided(char *args) {
+    const char *usage = "Usage: guided [depth] [--max-states N] [--quiet]\n";
+    int depth = 64;
+    size_t max_states = 0;
+    bool quiet = false;
+    bool got_depth = false;
+    std::istringstream input(args ? args : "");
+    std::string tok;
+    auto parse_u64 = [](const std::string& s, uint64_t& out) {
+        auto r = std::from_chars(s.data(), s.data() + s.size(), out);
+        return !s.empty() && r.ec == std::errc{} && r.ptr == s.data() + s.size();
+    };
+    while (input >> tok) {
+        if (tok == "--quiet") {
+            quiet = true;
+        } else if (tok == "--max-states") {
+            std::string val; uint64_t n = 0;
+            if (!(input >> val) || !parse_u64(val, n)) {
+                detsim::ui::ui_printf("%s", usage);
+                return 1;
+            }
+            max_states = static_cast<size_t>(n);
+        } else if (tok.rfind("--max-states=", 0) == 0) {
+            uint64_t n = 0;
+            if (!parse_u64(tok.substr(13), n)) {
+                detsim::ui::ui_printf("%s", usage);
+                return 1;
+            }
+            max_states = static_cast<size_t>(n);
+        } else if (!got_depth) {
+            uint64_t n = 0;
+            if (!parse_u64(tok, n) || n == 0 || n > INT32_MAX) {
+                detsim::ui::ui_printf("%s", usage);
+                return 1;
+            }
+            depth = static_cast<int>(n);
+            got_depth = true;
+        } else {
+            detsim::ui::ui_printf("%s", usage);
+            return 1;
+        }
+    }
+    SearchDisplayScope display(quiet);
+    return exec_guided(depth, max_states);
+}
+
+int cmd_pct(char *args) {
+    const char *usage = "Usage: pct <depth> <bug_depth> [runs] [--seed S] [--quiet]\n";
+    int depth = 0, bug_depth = 0, runs = 10;
+    uint64_t seed = 1;
+    bool quiet = false;
+    std::vector<uint64_t> pos;
+    std::istringstream input(args ? args : "");
+    std::string tok;
+    auto parse_u64 = [](const std::string& s, uint64_t& out) {
+        auto r = std::from_chars(s.data(), s.data() + s.size(), out);
+        return !s.empty() && r.ec == std::errc{} && r.ptr == s.data() + s.size();
+    };
+    while (input >> tok) {
+        if (tok == "--quiet") {
+            quiet = true;
+        } else if (tok == "--seed") {
+            std::string val;
+            if (!(input >> val) || !parse_u64(val, seed)) {
+                detsim::ui::ui_printf("%s", usage);
+                return 1;
+            }
+        } else if (tok.rfind("--seed=", 0) == 0) {
+            if (!parse_u64(tok.substr(7), seed)) {
+                detsim::ui::ui_printf("%s", usage);
+                return 1;
+            }
+        } else {
+            uint64_t n = 0;
+            if (!parse_u64(tok, n) || n == 0 || n > INT32_MAX) {
+                detsim::ui::ui_printf("%s", usage);
+                return 1;
+            }
+            pos.push_back(n);
+        }
+    }
+    if (pos.size() < 2 || pos.size() > 3) {
+        detsim::ui::ui_printf("%s", usage);
+        return 1;
+    }
+    depth = static_cast<int>(pos[0]);
+    bug_depth = static_cast<int>(pos[1]);
+    if (pos.size() == 3)
+        runs = static_cast<int>(pos[2]);
+    SearchDisplayScope display(quiet);
+    return exec_pct(depth, bug_depth, runs, seed);
+}
+
+int cmd_hybrid(char *args) {
+    const char *usage = "Usage: hybrid <walk_depth> <bug_depth> <walks> <bfs_depth> [--max-waypoints W] [--seed S] [--quiet]\n";
+    size_t max_waypoints = 16;
+    uint64_t seed = 1;
+    bool quiet = false;
+    std::vector<uint64_t> pos;
+    std::istringstream input(args ? args : "");
+    std::string tok;
+    auto parse_u64 = [](const std::string& s, uint64_t& out) {
+        auto r = std::from_chars(s.data(), s.data() + s.size(), out);
+        return !s.empty() && r.ec == std::errc{} && r.ptr == s.data() + s.size();
+    };
+    while (input >> tok) {
+        if (tok == "--quiet") {
+            quiet = true;
+        } else if (tok == "--max-waypoints") {
+            std::string val; uint64_t n = 0;
+            if (!(input >> val) || !parse_u64(val, n) || n == 0) {
+                detsim::ui::ui_printf("%s", usage);
+                return 1;
+            }
+            max_waypoints = static_cast<size_t>(n);
+        } else if (tok.rfind("--max-waypoints=", 0) == 0) {
+            uint64_t n = 0;
+            if (!parse_u64(tok.substr(16), n) || n == 0) {
+                detsim::ui::ui_printf("%s", usage);
+                return 1;
+            }
+            max_waypoints = static_cast<size_t>(n);
+        } else if (tok == "--seed") {
+            std::string val;
+            if (!(input >> val) || !parse_u64(val, seed)) {
+                detsim::ui::ui_printf("%s", usage);
+                return 1;
+            }
+        } else if (tok.rfind("--seed=", 0) == 0) {
+            if (!parse_u64(tok.substr(7), seed)) {
+                detsim::ui::ui_printf("%s", usage);
+                return 1;
+            }
+        } else {
+            uint64_t n = 0;
+            if (!parse_u64(tok, n) || n > INT32_MAX) {
+                detsim::ui::ui_printf("%s", usage);
+                return 1;
+            }
+            pos.push_back(n);
+        }
+    }
+    if (pos.size() != 4 || pos[0] == 0 || pos[1] == 0 || pos[2] == 0) {
+        detsim::ui::ui_printf("%s", usage);
+        return 1;
+    }
+    SearchDisplayScope display(quiet);
+    return exec_hybrid(static_cast<int>(pos[0]), static_cast<int>(pos[1]),
+                       static_cast<int>(pos[2]), static_cast<int>(pos[3]),
+                       max_waypoints, seed);
 }
 
 /* ======================================================================

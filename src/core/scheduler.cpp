@@ -18,6 +18,7 @@
 #include "search/audit.h"
 #include "search/expand.h"
 #include "search/search_config.h"
+#include "user_plugin.h"
 #include "state/sysstate_store.h"
 #include "utils.h"
 #include "state/soft_dirty_experiment.h"
@@ -39,10 +40,12 @@ extern "C" detsim::ui::NCursesUI *get_ncurses_ui();
 #include <cmath> // for log, exp
 #include <cstddef>
 #include <cstdlib>
+#include <deque>
 #include <fcntl.h>
 #include <limits>
 #include <optional>
 #include <nlohmann/json.hpp>
+#include <queue>
 #include <random>
 #include <set>
 #include <readline/readline.h>
@@ -1553,4 +1556,587 @@ int exec_rand(int depth)
                                 state_set.size(), "Random", state_set);
 
   return 0;
+}
+
+namespace {
+
+uint64_t state_abstract_hash(const sys_state& s)
+{
+  return s.has_abstract_hash ? s.abstract_hash
+                             : detsim::user_plugin::compute_abstract_state(s);
+}
+
+void flush_search_stores()
+{
+  StateStore::instance().wait_for_completion();
+  StateStorePacked::instance().flush_index();
+  SysStateStore::instance().flush_index();
+}
+
+struct GuidedEntry
+{
+  uint64_t hits;
+  int depth;
+  uint64_t seq;
+  hash_type ss_hash;
+  uint64_t abs_hash;
+};
+
+struct GuidedCmp
+{
+  bool operator()(const GuidedEntry& a, const GuidedEntry& b) const
+  {
+    if (a.hits != b.hits) return a.hits > b.hits;
+    if (a.depth != b.depth) return a.depth > b.depth;
+    return a.seq > b.seq;
+  }
+};
+
+struct WaypointCandidate
+{
+  hash_type ss_hash = 0;
+  uint64_t abs_hash = 0;
+  int depth = 0;
+  uint32_t faults_used = 0;
+};
+
+struct PctRunStats
+{
+  uint64_t steps = 0;
+  bool violation = false;
+  bool interrupted = false;
+};
+
+PctRunStats run_pct_walks(const sys_state& root_state, int depth, int bug_depth,
+                          int runs, uint64_t seed,
+                          std::unordered_map<uint64_t, uint64_t>& abs_hits,
+                          std::set<std::pair<uint64_t, uint32_t>>& abs_fault_seen,
+                          std::unordered_map<uint64_t, int>& abs_max_depth,
+                          std::vector<WaypointCandidate>* waypoints)
+{
+  PctRunStats stats;
+  const int prev_auto = auto_mode;
+  const auto prev_mode = ptmc_state.mode;
+  auto_mode = 1;
+  ptmc_state.mode = PTMC_STATE::MODE_BFS;
+  struct RestoreMode {
+    int prev_auto;
+    decltype(ptmc_state.mode) prev_mode;
+    ~RestoreMode() { auto_mode = prev_auto; ptmc_state.mode = prev_mode; }
+  } restore{prev_auto, prev_mode};
+
+  for (int r = 0; r < runs; ++r)
+  {
+    if (sigint_received)
+    {
+      stats.interrupted = true;
+      break;
+    }
+
+    std::mt19937_64 rng(seed + static_cast<uint64_t>(r));
+    std::set<int> change_points;
+    if (depth > 1 && bug_depth > 1)
+    {
+      const int target_cp = std::min(depth - 1, bug_depth - 1);
+      std::uniform_int_distribution<int> dist(1, depth - 1);
+      while (static_cast<int>(change_points.size()) < target_cp)
+        change_points.insert(dist(rng));
+    }
+
+    using ActorKey = std::tuple<int, int, int>;
+    std::map<ActorKey, uint64_t> prio;
+    uint64_t next_low_prio = (1ULL << 40);
+    std::uniform_int_distribution<uint64_t> prio_dist(1ULL << 41, UINT64_MAX);
+    auto get_prio = [&](const ActorAction& a) -> uint64_t {
+      const ActorKey key{a.process, a.thread, static_cast<int>(a.action)};
+      auto it = prio.find(key);
+      if (it == prio.end())
+        it = prio.emplace(key, prio_dist(rng)).first;
+      return it->second;
+    };
+
+    sys_state cur = root_state;
+    for (int step = 0; step < depth; ++step)
+    {
+      if (sigint_received)
+      {
+        stats.interrupted = true;
+        break;
+      }
+      auto actors = enumerated_actor_actions(cur);
+      if (actors.empty())
+        break;
+
+      ActorAction best = actors[0];
+      uint64_t best_prio = get_prio(best);
+      for (size_t i = 1; i < actors.size(); ++i)
+      {
+        const uint64_t p = get_prio(actors[i]);
+        const ActorKey ki{actors[i].process, actors[i].thread,
+                          static_cast<int>(actors[i].action)};
+        const ActorKey kb{best.process, best.thread,
+                          static_cast<int>(best.action)};
+        if (p > best_prio || (p == best_prio && ki < kb))
+        {
+          best = actors[i];
+          best_prio = p;
+        }
+      }
+
+      if (change_points.count(step))
+      {
+        const ActorKey key{best.process, best.thread,
+                           static_cast<int>(best.action)};
+        prio[key] = next_low_prio--;
+      }
+
+      std::vector<int> remaining;
+      int cardinality = -1;
+      TransitionResult result =
+          detsim::search::expand_actor_choice(cur, best, 0, cardinality,
+                                              remaining);
+      if (!result.property_violation && cardinality > 1)
+      {
+        const int chosen =
+            static_cast<int>(rng() % static_cast<uint64_t>(cardinality));
+        if (chosen != 0)
+        {
+          result = detsim::search::expand_actor_choice(cur, best, chosen,
+                                                       cardinality, remaining);
+        }
+      }
+
+      ++stats.steps;
+      ++g_save_count;
+      g_save_time_us += result.save_time.count();
+      g_restore_time_us += result.restore_time.count();
+
+      const hash_type succ_hash = result.new_state.ss_hash;
+      const uint64_t succ_abs = state_abstract_hash(result.new_state);
+      state_set.insert(succ_hash);
+      const bool new_abs = (abs_hits.find(succ_abs) == abs_hits.end());
+      abs_hits[succ_abs]++;
+      const bool new_abs_fault =
+          abs_fault_seen.emplace(succ_abs, result.new_state.faults_used).second;
+      auto md_it = abs_max_depth.find(succ_abs);
+      const bool deeper =
+          (md_it == abs_max_depth.end() || step + 1 > md_it->second);
+      if (deeper)
+        abs_max_depth[succ_abs] = step + 1;
+
+      if (waypoints && (new_abs || new_abs_fault || deeper) &&
+          result.code != CKPT_DISCARD)
+      {
+        waypoints->push_back(
+            {succ_hash, succ_abs, step + 1, result.new_state.faults_used});
+      }
+
+      if (result.property_violation)
+      {
+        stats.violation = true;
+        return stats;
+      }
+
+      result.new_state.clear_runtime_bindings();
+      cur = std::move(result.new_state);
+    }
+    if (stats.interrupted)
+      break;
+  }
+  return stats;
+}
+
+} // namespace
+
+int exec_guided(int max_depth, size_t max_states)
+{
+  reset_model_budget();
+  reset_search_session_if_isolated();
+  detsim::resident::Scope controlled_execution;
+  g_save_count = 0; g_save_time_us = 0; g_restore_time_us = 0;
+  reset_page_capture_stats();
+  detsim::page_restore::reset();
+  auto_mode = 1;
+  ptmc_state.mode = PTMC_STATE::MODE_BFS;
+  StateStore::instance().reset_stats();
+  StateStore::instance().disable_prefetch();
+  StatusMonitorScope status_monitor;
+
+  start_time = gettime();
+  const hash_type root_hash = ptmc_state.running_state.ss_hash;
+  sys_state root_state(root_hash);
+  const uint64_t root_abs = state_abstract_hash(root_state);
+
+  std::unordered_map<uint64_t, uint64_t> abs_hits;
+  std::unordered_set<uint64_t> unique_abs;
+  std::priority_queue<GuidedEntry, std::vector<GuidedEntry>, GuidedCmp> pq;
+  uint64_t next_seq = 0;
+  uint64_t steps = 0;
+  uint64_t ample_pruned_states = 0;
+  bool bounded = false;
+  bool violation = false;
+  bool interrupted = false;
+
+  state_set.insert(root_hash);
+  unique_abs.insert(root_abs);
+  pq.push({0, 0, next_seq++, root_hash, root_abs});
+
+  if (root_state.property_failed)
+  {
+    violation = true;
+  }
+
+  while (!violation && !pq.empty())
+  {
+    if (sigint_received)
+    {
+      interrupted = true;
+      break;
+    }
+
+    GuidedEntry entry = pq.top();
+    pq.pop();
+
+    if (expanded_budget(entry.ss_hash) == kExpandedUnbounded)
+      continue;
+
+    const uint64_t cur_hits = abs_hits[entry.abs_hash];
+    if (entry.hits < cur_hits)
+    {
+      entry.hits = cur_hits;
+      pq.push(entry);
+      continue;
+    }
+
+    abs_hits[entry.abs_hash]++;
+    if (entry.depth >= max_depth)
+    {
+      bounded = true;
+      continue;
+    }
+
+    sys_state s(entry.ss_hash);
+    for (int j = 0; j < NP; ++j)
+      ptmc_state.status[j] = s.status[j];
+
+    detsim::search::ExpandOptions expand_opts;
+    expand_opts.is_cycle_target = [&](hash_type h) {
+      return state_set.count(h) > 0;
+    };
+    detsim::search::Expansion expansion(s, true, expand_opts);
+    if (expansion.expanded())
+    {
+      TransitionResult result;
+      int choice = -1, cardinality = 0;
+      while (expansion.next(result, choice, cardinality))
+      {
+        poll_status_monitor();
+        g_save_time_us += result.save_time.count();
+        g_restore_time_us += result.restore_time.count();
+        g_save_count++;
+        steps++;
+
+        const uint64_t succ_abs = state_abstract_hash(result.new_state);
+        unique_abs.insert(succ_abs);
+
+        if (result.property_violation)
+        {
+          violation = true;
+          break;
+        }
+
+        if (result.code != CKPT_DISCARD)
+        {
+          const hash_type successor = result.new_state.ss_hash;
+          if (state_set.insert(successor).second)
+          {
+            pq.push({abs_hits[succ_abs], entry.depth + 1, next_seq++,
+                     successor, succ_abs});
+            if (max_states > 0 && state_set.size() >= max_states)
+            {
+              bounded = true;
+              break;
+            }
+          }
+        }
+      }
+      if (expansion.ample_pruned())
+        ++ample_pruned_states;
+    }
+
+    if (bounded)
+      break;
+    if (!violation)
+      record_expanded(entry.ss_hash, kExpandedUnbounded);
+  }
+
+  stop_status_monitor();
+  if (interrupted)
+  {
+    flush_search_stores();
+    sigint_received = 0;
+  }
+  const char* status = violation ? "violation"
+                       : interrupted ? "interrupted"
+                       : (bounded || !pq.empty()) ? "bounded"
+                       : "complete";
+  if (violation)
+    show_syscall_history();
+  nlohmann::json summary = {
+      {"status", status},
+      {"steps", steps},
+      {"unique_states", state_set.size()},
+      {"unique_abstract", unique_abs.size()},
+      {"max_depth", max_depth},
+      {"max_states", max_states},
+      {"violation", violation}};
+  detsim::ui::ui_printf("GUIDED_RESULT %s\n", summary.dump().c_str());
+  detsim::ui::ui_printf("SEARCH_WORK {\"transitions\":%zu}\n", g_save_count.load());
+  if (ample_pruned_states > 0 ||
+      detsim::search::search_config().por == detsim::search::PorMode::Ample)
+    detsim::ui::ui_printf("SEARCH_POR {\"ample_pruned\":%llu}\n",
+                          static_cast<unsigned long long>(ample_pruned_states));
+  detsim::search::audit::summary(
+      "guided", max_depth, root_hash, steps, state_set.size(),
+      violation ? "Violation" : (bounded ? "Bounded" : "Complete"), state_set);
+  return violation ? 1 : 0;
+}
+
+int exec_pct(int depth, int bug_depth, int runs, uint64_t seed)
+{
+  if (depth < 1 || bug_depth < 1 || runs < 1)
+  {
+    detsim::ui::ui_printf("Invalid PCT parameters: depth, bug_depth, runs must be >= 1\n");
+    return 1;
+  }
+  reset_model_budget();
+  reset_search_session_if_isolated();
+  detsim::resident::Scope controlled_execution;
+  g_save_count = 0; g_save_time_us = 0; g_restore_time_us = 0;
+  StateStore::instance().reset_stats();
+  StateStore::instance().disable_prefetch();
+  StatusMonitorScope status_monitor;
+
+  start_time = gettime();
+  const hash_type root_hash = ptmc_state.running_state.ss_hash;
+  sys_state root_state(root_hash);
+
+  std::unordered_map<uint64_t, uint64_t> abs_hits;
+  std::set<std::pair<uint64_t, uint32_t>> abs_fault_seen;
+  std::unordered_map<uint64_t, int> abs_max_depth;
+
+  state_set.insert(root_hash);
+  const uint64_t root_abs = state_abstract_hash(root_state);
+  abs_hits[root_abs] = 1;
+  abs_fault_seen.emplace(root_abs, root_state.faults_used);
+  abs_max_depth[root_abs] = 0;
+
+  PctRunStats stats =
+      run_pct_walks(root_state, depth, bug_depth, runs, seed, abs_hits,
+                    abs_fault_seen, abs_max_depth, nullptr);
+
+  stop_status_monitor();
+  if (stats.interrupted)
+  {
+    flush_search_stores();
+    sigint_received = 0;
+  }
+  if (stats.violation)
+    show_syscall_history();
+
+  nlohmann::json summary = {
+      {"runs", runs},
+      {"steps", stats.steps},
+      {"unique_states", state_set.size()},
+      {"unique_abstract", abs_hits.size()},
+      {"depth", depth},
+      {"bug_depth", bug_depth},
+      {"seed", seed},
+      {"violation", stats.violation},
+      {"interrupted", stats.interrupted}};
+  detsim::ui::ui_printf("PCT_RESULT %s\n", summary.dump().c_str());
+  detsim::search::audit::summary(
+      "pct", depth, root_hash, stats.steps, state_set.size(),
+      stats.violation ? "Violation" : "Random", state_set);
+  return stats.violation ? 1 : 0;
+}
+
+int exec_hybrid(int walk_depth, int bug_depth, int walks, int bfs_depth,
+                size_t max_waypoints, uint64_t seed)
+{
+  if (walk_depth < 1 || bug_depth < 1 || walks < 1 || bfs_depth < 0)
+  {
+    detsim::ui::ui_printf("Invalid hybrid parameters\n");
+    return 1;
+  }
+  reset_model_budget();
+  reset_search_session_if_isolated();
+  detsim::resident::Scope controlled_execution;
+  g_save_count = 0; g_save_time_us = 0; g_restore_time_us = 0;
+  StateStore::instance().reset_stats();
+  StateStore::instance().disable_prefetch();
+  StatusMonitorScope status_monitor;
+
+  start_time = gettime();
+  const hash_type root_hash = ptmc_state.running_state.ss_hash;
+  sys_state root_state(root_hash);
+
+  std::unordered_map<uint64_t, uint64_t> abs_hits;
+  std::set<std::pair<uint64_t, uint32_t>> abs_fault_seen;
+  std::unordered_map<uint64_t, int> abs_max_depth;
+  std::vector<WaypointCandidate> candidates;
+
+  state_set.insert(root_hash);
+  const uint64_t root_abs = state_abstract_hash(root_state);
+  abs_hits[root_abs] = 1;
+  abs_fault_seen.emplace(root_abs, root_state.faults_used);
+  abs_max_depth[root_abs] = 0;
+  candidates.push_back({root_hash, root_abs, 0, root_state.faults_used});
+
+  // Stage A: PCT walks to discover diverse/rare waypoints.
+  PctRunStats stage_a =
+      run_pct_walks(root_state, walk_depth, bug_depth, walks, seed, abs_hits,
+                    abs_fault_seen, abs_max_depth, &candidates);
+
+  uint64_t stage_b_steps = 0;
+  size_t selected_count = 0;
+  bool violation = stage_a.violation;
+  bool interrupted = stage_a.interrupted;
+
+  // Deduplicate and rank candidate waypoints by rarity, depth, and faults_used.
+  std::unordered_map<hash_type, WaypointCandidate> best_by_hash;
+  for (const auto& wp : candidates)
+  {
+    auto it = best_by_hash.find(wp.ss_hash);
+    if (it == best_by_hash.end() || wp.depth > it->second.depth)
+      best_by_hash[wp.ss_hash] = wp;
+  }
+  std::vector<WaypointCandidate> ranked;
+  ranked.reserve(best_by_hash.size());
+  for (const auto& [h, wp] : best_by_hash)
+  {
+    (void)h;
+    ranked.push_back(wp);
+  }
+  std::sort(ranked.begin(), ranked.end(),
+            [&](const WaypointCandidate& a, const WaypointCandidate& b) {
+              const uint64_t ha = abs_hits[a.abs_hash];
+              const uint64_t hb = abs_hits[b.abs_hash];
+              if (ha != hb) return ha < hb;
+              if (a.depth != b.depth) return a.depth > b.depth;
+              if (a.faults_used != b.faults_used)
+                return a.faults_used > b.faults_used;
+              return a.ss_hash < b.ss_hash;
+            });
+  if (max_waypoints > 0 && ranked.size() > max_waypoints)
+    ranked.resize(max_waypoints);
+  selected_count = ranked.size();
+
+  // Stage B: Bounded BFS from each selected waypoint.
+  if (!violation && !interrupted && bfs_depth > 0)
+  {
+    const int prev_auto = auto_mode;
+    const auto prev_mode = ptmc_state.mode;
+    auto_mode = 1;
+    ptmc_state.mode = PTMC_STATE::MODE_BFS;
+    struct RestoreMode {
+      int prev_auto;
+      decltype(ptmc_state.mode) prev_mode;
+      ~RestoreMode() { auto_mode = prev_auto; ptmc_state.mode = prev_mode; }
+    } restore{prev_auto, prev_mode};
+
+    std::unordered_set<hash_type> expanded_stage_b;
+    for (const auto& wp : ranked)
+    {
+      if (violation || interrupted)
+        break;
+      if (expanded_stage_b.count(wp.ss_hash))
+        continue;
+
+      std::deque<std::pair<hash_type, int>> q;
+      q.emplace_back(wp.ss_hash, 0);
+      while (!q.empty() && !violation)
+      {
+        if (sigint_received)
+        {
+          interrupted = true;
+          break;
+        }
+        auto [cur_hash, rel_depth] = q.front();
+        q.pop_front();
+        if (rel_depth >= bfs_depth)
+          continue;
+        if (!expanded_stage_b.insert(cur_hash).second)
+          continue;
+
+        sys_state s(cur_hash);
+        for (int j = 0; j < NP; ++j)
+          ptmc_state.status[j] = s.status[j];
+        if (s.property_failed)
+        {
+          violation = true;
+          break;
+        }
+
+        detsim::search::ExpandOptions expand_opts;
+        expand_opts.is_cycle_target = [&](hash_type h) {
+          return expanded_stage_b.count(h) > 0;
+        };
+        detsim::search::Expansion expansion(s, true, expand_opts);
+        if (!expansion.expanded())
+          continue;
+
+        TransitionResult result;
+        int choice = -1, cardinality = 0;
+        while (expansion.next(result, choice, cardinality))
+        {
+          poll_status_monitor();
+          g_save_time_us += result.save_time.count();
+          g_restore_time_us += result.restore_time.count();
+          g_save_count++;
+          stage_b_steps++;
+
+          const hash_type succ_hash = result.new_state.ss_hash;
+          const uint64_t succ_abs = state_abstract_hash(result.new_state);
+          state_set.insert(succ_hash);
+          abs_hits[succ_abs]++;
+
+          if (result.property_violation)
+          {
+            violation = true;
+            break;
+          }
+          if (result.code != CKPT_DISCARD && rel_depth + 1 < bfs_depth &&
+              !expanded_stage_b.count(succ_hash))
+          {
+            q.emplace_back(succ_hash, rel_depth + 1);
+          }
+        }
+      }
+    }
+  }
+
+  stop_status_monitor();
+  if (interrupted)
+  {
+    flush_search_stores();
+    sigint_received = 0;
+  }
+  if (violation)
+    show_syscall_history();
+
+  nlohmann::json summary = {
+      {"waypoints", selected_count},
+      {"stage_a_steps", stage_a.steps},
+      {"stage_b_steps", stage_b_steps},
+      {"unique_states", state_set.size()},
+      {"unique_abstract", abs_hits.size()},
+      {"violation", violation},
+      {"interrupted", interrupted}};
+  detsim::ui::ui_printf("HYBRID_RESULT %s\n", summary.dump().c_str());
+  detsim::search::audit::summary(
+      "hybrid", walk_depth + bfs_depth, root_hash,
+      stage_a.steps + stage_b_steps, state_set.size(),
+      violation ? "Violation" : "Random", state_set);
+  return violation ? 1 : 0;
 }
