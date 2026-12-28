@@ -17,6 +17,7 @@
 #include "state/transition_profile.h"
 #include "search/audit.h"
 #include "search/expand.h"
+#include "search/search_config.h"
 #include "state/sysstate_store.h"
 #include "utils.h"
 #include "state/soft_dirty_experiment.h"
@@ -741,8 +742,10 @@ EnumerationSummary enumerate_state(const sys_state& source, bool may_expand,
     PresetChoiceScope() { auto_mode = 1; ptmc_state.mode = PTMC_STATE::MODE_BFS; }
     ~PresetChoiceScope() { auto_mode = previous_auto; ptmc_state.mode = previous_mode; }
   } choice_scope;
-  detsim::search::Expansion expansion(source, may_expand);
-  if (!expansion.expanded()) return {expansion.kind(), 0};
+  detsim::search::ExpandOptions expand_opts;
+  expand_opts.is_cycle_target = [&](hash_type h) { return h == source.ss_hash; };
+  detsim::search::Expansion expansion(source, may_expand, expand_opts);
+  if (!expansion.expanded()) return {expansion.kind(), 0, false};
   if (!callback) throw std::runtime_error("Single-state expansion requires an edge callback");
   uint64_t emitted = 0;
   TransitionResult result;
@@ -755,11 +758,11 @@ EnumerationSummary enumerate_state(const sys_state& source, bool may_expand,
     const bool violation = result.property_violation || result.new_state.property_failed;
     callback(expansion.current_actor(), choice, cardinality, result);
     ++emitted;
-    if (violation) return {EnumerationKind::Violation, emitted};
+    if (violation) return {EnumerationKind::Violation, emitted, expansion.ample_pruned()};
   }
   // A failed final restore is a worker failure, never a successful Done receipt.
   load(source.ss_hash);
-  return {EnumerationKind::Expanded, emitted};
+  return {EnumerationKind::Expanded, emitted, expansion.ample_pruned()};
 }
 
 /* auto mode: */
@@ -853,6 +856,7 @@ int exec_bfs()
   };
 
   /* until no state in queue */
+  uint64_t ample_pruned_states = 0;
   int loop_count = 0;
   while (true)
   {
@@ -886,7 +890,9 @@ int exec_bfs()
                  "happen if the state is properly saved.",
                  j);
 
-    detsim::search::Expansion expansion(s, true);
+    detsim::search::ExpandOptions expand_opts;
+    expand_opts.is_cycle_target = [&](hash_type h) { return state_set.count(h) > 0; };
+    detsim::search::Expansion expansion(s, true, expand_opts);
     if (expansion.expanded())
     {
       TransitionResult result;
@@ -924,6 +930,8 @@ int exec_bfs()
             state_queue_append(result.new_state);
         }
       }
+      if (expansion.ample_pruned())
+        ++ample_pruned_states;
     }
     // Every actor and every discovered choice of this configuration was
     // enumerated (a terminal state enumerates the empty set), so the state is
@@ -981,6 +989,10 @@ int exec_bfs()
   detsim::ui::ui_printf("Time elapsed: %lfs, speed = %lf states/s\n", time_used,
                         states_searched_this_run / time_used);
   StateStore::instance().print_stats();
+  if (ample_pruned_states > 0 ||
+      detsim::search::search_config().por == detsim::search::PorMode::Ample)
+    detsim::ui::ui_printf("SEARCH_POR {\"ample_pruned\":%llu}\n",
+                          static_cast<unsigned long long>(ample_pruned_states));
   report_work();
   report_search_exited(exited_receipt);
   detsim::search::audit::summary("bfs", -1, root_hash, states_searched_this_run,
@@ -1056,15 +1068,19 @@ struct DFSFrame
 
 int do_dfs_iterative(hash_type initial_ss_hash, int initial_depth,
                      std::optional<SearchExitedReceipt>& exited_receipt,
-                     bool& depth_limit_reached)
+                     bool& depth_limit_reached,
+                     uint64_t* out_ample_pruned = nullptr)
 {
   std::vector<DFSFrame> stack;
   stack.reserve(1024);
+  std::unordered_map<hash_type, size_t> on_stack_count;
+  uint64_t ample_pruned_states = 0;
 
   DFSFrame root;
   root.ss_hash = initial_ss_hash;
   root.depth = initial_depth;
   root.state = 0;
+  on_stack_count[root.ss_hash]++;
   stack.push_back(std::move(root));
 
   auto stop_for_violation = [&]() {
@@ -1085,13 +1101,24 @@ int do_dfs_iterative(hash_type initial_ss_hash, int initial_depth,
 
   auto finish_frame = [&](const SearchCoverage& coverage, bool publish) {
     const SearchCoverage result = coverage;
-    if (publish)
+    const hash_type finished_hash = stack.back().ss_hash;
+    const bool frame_ample_pruned =
+        stack.back().expansion && stack.back().expansion->ample_pruned();
+    if (frame_ample_pruned)
+      ++ample_pruned_states;
+    if (publish && !frame_ample_pruned)
     {
-      dfs_coverage[stack.back().ss_hash][stack.back().depth] = result;
+      dfs_coverage[finished_hash][stack.back().depth] = result;
       // Inductively all actors/choices and every child's reachable closure
       // finished without a cutoff. This proof is independent of query depth.
       if (!result.depth_cut)
-        fully_covered.insert(stack.back().ss_hash);
+        fully_covered.insert(finished_hash);
+    }
+    auto it = on_stack_count.find(finished_hash);
+    if (it != on_stack_count.end())
+    {
+      if (--it->second == 0)
+        on_stack_count.erase(it);
     }
     stack.pop_back();
     if (!stack.empty()) stack.back().coverage.merge(result);
@@ -1163,7 +1190,11 @@ int do_dfs_iterative(hash_type initial_ss_hash, int initial_depth,
         frame.s.emplace(frame.ss_hash);
       if (frame.s->property_failed)
         return stop_for_violation();
-      frame.expansion.emplace(*frame.s, true);
+      detsim::search::ExpandOptions expand_opts;
+      expand_opts.is_cycle_target = [&](hash_type h) {
+        return on_stack_count.count(h) > 0;
+      };
+      frame.expansion.emplace(*frame.s, true, expand_opts);
       if (!frame.expansion->expanded())
       {
         // A terminal state expands the empty set; the cutoff is a completed
@@ -1249,11 +1280,14 @@ int do_dfs_iterative(hash_type initial_ss_hash, int initial_depth,
        * full metadata decode plus one tracee decode per node, and a depth-first
        * stack holds at most `depth` frames (a few hundred KB). The enumerator
        * also points at it, so keeping it alive is what makes resume free. */
+      on_stack_count[new_frame.ss_hash]++;
       stack.push_back(std::move(new_frame));
       continue;
     }
   }
 
+  if (out_ample_pruned)
+    *out_ample_pruned = ample_pruned_states;
   return 0;
 }
 
@@ -1282,9 +1316,11 @@ int exec_dfs(int depth)
 
   std::optional<SearchExitedReceipt> exited_receipt;
   bool depth_limit_reached = false;
+  uint64_t ample_pruned_states = 0;
   const hash_type root_hash = ptmc_state.running_state.ss_hash;
   const int stopped = do_dfs_iterative(root_hash, depth, exited_receipt,
-                                       depth_limit_reached);
+                                       depth_limit_reached,
+                                       &ample_pruned_states);
   if (stopped) {
     stop_status_monitor();
     return stopped;
@@ -1323,6 +1359,10 @@ int exec_dfs(int depth)
   if (page_capture_enabled()) report_page_capture_stats();
   detsim::page_restore::report();
   detsim::ui::ui_printf("SEARCH_WORK {\"transitions\":%zu}\n", g_save_count.load());
+  if (ample_pruned_states > 0 ||
+      detsim::search::search_config().por == detsim::search::PorMode::Ample)
+    detsim::ui::ui_printf("SEARCH_POR {\"ample_pruned\":%llu}\n",
+                          static_cast<unsigned long long>(ample_pruned_states));
   detsim::profile::report("TRANSITION_PROFILE");
   report_search_exited(exited_receipt);
   detsim::search::audit::summary(

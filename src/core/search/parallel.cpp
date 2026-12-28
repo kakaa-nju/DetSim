@@ -6,6 +6,7 @@
 #include "object_transport.h"
 #include "compatibility.h"
 #include "worker.h"
+#include "search_config.h"
 #include "config.h"
 #include "monitor.h"
 #include "runtime_profile.h"
@@ -390,7 +391,7 @@ Report run_parallel(const sys_state& root, const Options& options) {
                         auto ready = pool ? snapshot::load_shared_state(ticket->state, root.model_identity, *pool)
                                           : snapshot::ReadyState{sys_state(ticket->state), {}};
                         const auto& source = ready.state;
-                        if (!pool) ready.actors = enabled_actor_actions(source);
+                        if (!pool) ready.actors = enumerated_actor_actions(source);
                         worker.source_budget = source.error_bound; worker.source_violation = source.property_failed;
                         for (const auto& actor : ready.actors) worker.actors.insert(action_key(actor));
                         journal->write({{"event","lease"},{"worker",worker.id},{"lease",ticket->lease_id},
@@ -542,8 +543,14 @@ Report run_parallel(const sys_state& root, const Options& options) {
                 } else {
                     require(!worker.violation && !worker.source_violation, "Worker completion omitted property violation");
                     if (done->kind == wire::DoneKind::Expanded) {
+                        const bool ample_ok =
+                            search_config().por == PorMode::Ample &&
+                            done->ample_pruned &&
+                            !worker.choices.empty() &&
+                            done->emitted == worker.successors.size();
                         require(ticket.may_expand && worker.source_budget > 0 && !worker.actors.empty() &&
-                                worker.choices.size() == worker.actors.size(), "Incomplete worker actor expansion");
+                                (worker.choices.size() == worker.actors.size() || ample_ok),
+                                "Incomplete worker actor expansion");
                         for (const auto& [actor, choices] : worker.choices) {
                             const auto count = worker.choice_counts.at(actor);
                             if (count == 0) require(choices.size() == 1 && *choices.begin() < 0, "Invalid fixed worker choice set");

@@ -14,6 +14,7 @@
 #include "sync/futexstate.h"
 #include "net/emu.h"
 #include "process/process_state.h"
+#include "search/search_config.h"
 #include <cassert>
 #include <cstring>
 #include <sys/ptrace.h>
@@ -711,6 +712,143 @@ bool enter(pid_t pid, int syscall_nr, syscall_info& info)
 int exit(pid_t pid, syscall_info& info)
 {
     return g_dispatcher.on_exit(pid, info);
+}
+
+bool is_global_or_nondet_syscall(int tracee_idx, const syscall_info& info)
+{
+    const int nr = info.nr;
+    if (nr < 0 || nr >= 450)
+        return true;
+    if (choose_many[nr] > 0)
+        return true;
+
+    const auto& scfg = detsim::search::search_config();
+    const bool crash_enabled = scfg.crash.enabled;
+
+    auto is_ipc_fd = [&](int fd) -> bool {
+        if (tracee_idx < 0 || tracee_idx >= NP)
+            return true;
+        const auto& fm = ptmc_state.fd_managers[tracee_idx];
+        if (!fm)
+            return true;
+        if (!fm->is_allocated(fd))
+            return false;
+        const FdType kind = fm->get_fd_type(fd);
+        return kind == FdType::SOCKET || kind == FdType::PIPE ||
+               kind == FdType::EVENTFD;
+    };
+
+    switch (nr) {
+        // Explicit IPC, synchronization, wait, lifecycle, and close syscalls
+        // (closing a TCP socket delivers EOF to the peer).
+        case SYS_sendto:
+        case SYS_recvfrom:
+        case SYS_socket:
+        case SYS_connect:
+        case SYS_bind:
+        case SYS_listen:
+        case SYS_accept:
+        case SYS_accept4:
+        case SYS_poll:
+        case SYS_epoll_wait:
+        case SYS_epoll_pwait:
+        case SYS_epoll_pwait2:
+        case SYS_pselect6:
+        case SYS_nanosleep:
+        case SYS_clock_nanosleep:
+        case SYS_futex:
+        case SYS_clone:
+        case SYS_clone3:
+        case SYS_exit:
+        case SYS_exit_group:
+        case SYS_eventfd:
+        case SYS_eventfd2:
+        case SYS_close:
+            return true;
+
+        case SYS_read:
+            return is_ipc_fd(static_cast<int>(info.args[0]));
+
+        case SYS_write:
+        case SYS_writev:
+            if (crash_enabled)
+                return true;
+            return is_ipc_fd(static_cast<int>(info.args[0]));
+
+        case SYS_pwrite64:
+        case SYS_pwritev:
+        case SYS_ftruncate:
+        case SYS_fallocate:
+        case SYS_fsync:
+        case SYS_fdatasync:
+        case SYS_rename:
+        case SYS_renameat:
+        case SYS_renameat2:
+        case SYS_unlink:
+        case SYS_unlinkat:
+            return crash_enabled;
+
+        case SYS_open:
+        case SYS_openat:
+            if (crash_enabled) {
+                const int flags = static_cast<int>(
+                    nr == SYS_open ? info.args[1] : info.args[2]);
+                if (flags & (O_CREAT | O_TRUNC))
+                    return true;
+            }
+            return false;
+
+        // Purely local deterministic syscalls.
+        case SYS_brk:
+        case SYS_mmap:
+        case SYS_munmap:
+        case SYS_mprotect:
+        case SYS_madvise:
+        case SYS_mremap:
+        case SYS_getpid:
+        case SYS_gettid:
+        case SYS_getuid:
+        case SYS_geteuid:
+        case SYS_getgid:
+        case SYS_getegid:
+        case SYS_rt_sigprocmask:
+        case SYS_rt_sigaction:
+        case SYS_sigaltstack:
+        case SYS_set_robust_list:
+        case SYS_get_robust_list:
+        case SYS_set_tid_address:
+        case SYS_rseq:
+        case SYS_uname:
+        case SYS_sysinfo:
+        case SYS_sched_getaffinity:
+        case SYS_getrlimit:
+        case SYS_prlimit64:
+        case SYS_prctl:
+        case SYS_umask:
+        case SYS_lseek:
+        case SYS_fstat:
+        case SYS_stat:
+        case SYS_lstat:
+        case SYS_newfstatat:
+        case SYS_statx:
+        case SYS_getcwd:
+        case SYS_access:
+        case SYS_faccessat:
+        case SYS_faccessat2:
+        case SYS_readlink:
+        case SYS_readlinkat:
+        case SYS_fcntl:
+        case SYS_ioctl:
+        case SYS_epoll_create:
+        case SYS_epoll_create1:
+        case SYS_epoll_ctl:
+        case SYS_pread64:
+            return false;
+
+        // Fail-safe: treat clock/random/pipe/unknown/unsupported syscalls as global.
+        default:
+            return true;
+    }
 }
 
 } // namespace syscall_dispatch

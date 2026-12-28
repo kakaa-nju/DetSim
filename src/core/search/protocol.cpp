@@ -181,6 +181,7 @@ void encode(Writer& out, const Message& message) {
             out.scalar(uint8_t(value.property_violation)); out.scalar(uint8_t(value.result_code)); out.bundle(value.bundle);
         } else if constexpr (std::is_same_v<T, Done>) {
             out.scalar(value.lease_id); out.scalar(value.source); out.scalar(uint8_t(value.kind)); out.scalar(value.emitted);
+            out.scalar(uint8_t(value.ample_pruned));
         } else if constexpr (std::is_same_v<T, Error>) {
             out.scalar(value.lease_id); out.scalar(value.source); out.text(value.reason);
         }
@@ -264,7 +265,8 @@ Message decode(Reader& in, Type type) {
             Done done; done.lease_id = in.scalar<uint64_t>(); done.source = in.scalar<uint64_t>();
             const auto kind = in.scalar<uint8_t>();
             if (kind > uint8_t(DoneKind::Violation)) fail("Invalid worker protocol completion kind");
-            done.kind = DoneKind(kind); done.emitted = in.scalar<uint64_t>(); return done;
+            done.kind = DoneKind(kind); done.emitted = in.scalar<uint64_t>();
+            done.ample_pruned = in.boolean(); return done;
         }
         case Type::Error: { auto lease = in.scalar<uint64_t>(), source = in.scalar<uint64_t>(); return Error{lease, source, in.text()}; }
         case Type::Shutdown: return Shutdown{};

@@ -147,6 +147,10 @@ bool enter(pid_t pid, int syscall_nr, syscall_info& info);
 // Returns: checkpoint decision
 int exit(pid_t pid, syscall_info& info);
 
+// True if syscall can affect other processes, nondeterminism, durability
+// (when crash modeling is enabled), or is unrecognized/unsupported.
+bool is_global_or_nondet_syscall(int tracee_idx, const syscall_info& info);
+
 } // namespace syscall_dispatch
 
 #endif /* __SYSCALL_DISPATCHER_H */

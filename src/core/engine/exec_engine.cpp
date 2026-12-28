@@ -12,6 +12,7 @@
 #include "log_wrapper.h"
 #include "monitor.h"
 #include "state/state.h"
+#include "search/search_config.h"
 #include "proc_status.h"
 #include <linux/audit.h>
 #include <climits>
@@ -57,8 +58,9 @@ bool ExecutionEngine::handle_signal(pid_t pid, int wstatus)
     return true;
 }
 
-int ExecutionEngine::do_single_syscall(pid_t pid, syscall_info& info)
+int ExecutionEngine::do_single_syscall(pid_t pid, syscall_info& info, bool* out_was_local)
 {
+    if (out_was_local) *out_was_local = false;
     if (complete_pending_syscall(ptmc_state.cursor, pid, info)) return CKPT_YES;
     int wstatus = 0;
     struct ptrace_syscall_info psi;
@@ -107,6 +109,9 @@ int ExecutionEngine::do_single_syscall(pid_t pid, syscall_info& info)
     // Entry handlers (notably clone/futex) must see this syscall, not the
     // previous syscall or an uninitialized argument buffer.
     syscall_dispatch::enter(pid, info.nr, info);
+    // Classify before exit() mutates fd tables (or closes a descriptor).
+    const bool syscall_is_global =
+        syscall_dispatch::is_global_or_nondet_syscall(ptmc_state.cursor, info);
 
     // Execute syscall
     {
@@ -138,7 +143,13 @@ int ExecutionEngine::do_single_syscall(pid_t pid, syscall_info& info)
     }
 
     info.rval = psi.exit.rval;
-    return syscall_dispatch::exit(pid, info);
+    const int ckpt = syscall_dispatch::exit(pid, info);
+    if (out_was_local) {
+        *out_was_local = !syscall_is_global &&
+                         ptmc_state.n_choose <= 1 &&
+                         (ckpt == CKPT_YES || ckpt == CKPT_NO);
+    }
+    return ckpt;
 }
 
 int ExecutionEngine::execute_syscall(pid_t pid, syscall_info& info)
@@ -191,20 +202,21 @@ ExecResult ExecutionEngine::execute_step(const sys_state& state, syscall_info& i
         }
 
         // Execute syscall on this specific thread
-        int result = do_single_syscall(pid, info);
+        bool was_local = false;
+        int result = do_single_syscall(pid, info, &was_local);
 
         switch (result) {
             case CKPT_NO:
-                return ExecResult(ExecStatus::SUCCESS, CKPT_YES, "Syscall completed");
+                return ExecResult(ExecStatus::SUCCESS, CKPT_YES, "Syscall completed", was_local);
             case CKPT_DISCARD:
-                return ExecResult(ExecStatus::DISCARD, CKPT_DISCARD, "Thread blocked");
+                return ExecResult(ExecStatus::DISCARD, CKPT_DISCARD, "Thread blocked", false);
             case CKPT_EXIT:
-                return ExecResult(ExecStatus::EXIT, CKPT_EXIT, "Thread exited");
+                return ExecResult(ExecStatus::EXIT, CKPT_EXIT, "Thread exited", false);
             case CKPT_STOP:
-                return ExecResult(ExecStatus::CRASH, CKPT_STOP, "Process crashed");
+                return ExecResult(ExecStatus::CRASH, CKPT_STOP, "Process crashed", false);
             case CKPT_YES:
             default:
-                return ExecResult(ExecStatus::SUCCESS, CKPT_YES, "Checkpoint saved");
+                return ExecResult(ExecStatus::SUCCESS, CKPT_YES, "Checkpoint saved", was_local);
         }
     }
 
@@ -241,20 +253,49 @@ ExecResult ExecutionEngine::execute_step(const sys_state& state, syscall_info& i
         ptmc_state.current_thread_idx[tracee_idx] = thread_idx;
         ptmc_state.running_state.child[tracee_idx].current_thread_idx = thread_idx;
 
-        int result = do_single_syscall(pid, info);
+        const auto& scfg = detsim::search::search_config();
+        const int limit = scfg.macro_step ? scfg.macro_step_limit : 1;
+        bool all_local = true;
+        int result = CKPT_YES;
+
+        for (int step = 0; step < limit; ++step) {
+            if (step > 0) {
+                ptmc_state.n_choose = 0;
+            }
+            bool was_local = false;
+            result = do_single_syscall(pid, info, &was_local);
+            all_local = all_local && was_local;
+            ptmc_state.running_state.child[tracee_idx].si[thread_idx] = info;
+
+            if (result != CKPT_YES && result != CKPT_NO)
+                break;
+            if (!was_local)
+                break;
+            if (step + 1 >= limit)
+                break;
+
+            const auto& child_threads = ptmc_state.running_state.child[tracee_idx].threads;
+            if (thread_idx < 0 || thread_idx >= static_cast<int>(child_threads.size()))
+                break;
+            const auto& cur_thread = child_threads[thread_idx];
+            if (!cur_thread.alive ||
+                (cur_thread.pending_syscall &&
+                 cur_thread.pending_syscall->phase == PendingPhase::Waiting))
+                break;
+        }
 
         switch (result) {
             case CKPT_NO:
-                return ExecResult(ExecStatus::SUCCESS, CKPT_YES, "Syscall completed");
+                return ExecResult(ExecStatus::SUCCESS, CKPT_YES, "Syscall completed", all_local);
             case CKPT_DISCARD:
-                return ExecResult(ExecStatus::DISCARD, CKPT_DISCARD, "Thread blocked");
+                return ExecResult(ExecStatus::DISCARD, CKPT_DISCARD, "Thread blocked", false);
             case CKPT_EXIT:
-                return ExecResult(ExecStatus::EXIT, CKPT_EXIT, "Process exited");
+                return ExecResult(ExecStatus::EXIT, CKPT_EXIT, "Process exited", false);
             case CKPT_STOP:
-                return ExecResult(ExecStatus::CRASH, CKPT_STOP, "Process crashed");
+                return ExecResult(ExecStatus::CRASH, CKPT_STOP, "Process crashed", false);
             case CKPT_YES:
             default:
-                return ExecResult(ExecStatus::SUCCESS, CKPT_YES, "Checkpoint saved");
+                return ExecResult(ExecStatus::SUCCESS, CKPT_YES, "Checkpoint saved", all_local);
         }
     }
 

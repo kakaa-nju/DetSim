@@ -1,4 +1,5 @@
 #include "search/expand.h"
+#include "search/search_config.h"
 
 #include "config.h"
 #include "monitor.h"
@@ -50,7 +51,7 @@ TransitionResult expand_actor_choice(const sys_state& source,
 
 Expansion::Expansion(const sys_state& source, bool may_expand,
                      ExpandOptions options)
-    : source_(&source), actors_(enabled_actor_actions(source)),
+    : source_(&source), actors_(enumerated_actor_actions(source)),
       kind_(classify_enumeration(source, actors_, may_expand)), options_(options)
 {
 }
@@ -108,6 +109,23 @@ bool Expansion::next(TransitionResult& result, int& choice, int& cardinality)
     choice = actors_[current_actor_].action == TransitionAction::Timeout ? DETSIM_CHOICE_TIMEOUT :
         (ptmc_state.n_choose ? ptmc_state.choose : -1);
     cardinality = cardinality_;
+    if (detsim::search::search_config().por == PorMode::Ample &&
+        !options_.random_actor &&
+        current_actor_ + 1 < actors_.size() &&
+        actors_[current_actor_].action == TransitionAction::Normal &&
+        cardinality_ <= 1 &&
+        remaining_.empty() &&
+        result.code == CKPT_YES &&
+        result.last_step_was_local &&
+        !result.property_violation &&
+        result.new_state.ss_hash != source_->ss_hash &&
+        (!options_.is_cycle_target || !options_.is_cycle_target(result.new_state.ss_hash)))
+    {
+      ample_pruned_ = true;
+      actor_pos_ = actors_.size();
+      remaining_.clear();
+      actor_started_ = false;
+    }
     return true;
   }
 }

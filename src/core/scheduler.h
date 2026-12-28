@@ -63,7 +63,7 @@ void load(hash_type hash);
 // actor/choice edge is delivered, including duplicate target hashes. The result
 // and selected choice remain valid for the callback; retain no live references.
 enum class EnumerationKind { Expanded, Terminal, DepthCut, ModelBudget, Violation };
-struct EnumerationSummary { EnumerationKind kind; uint64_t emitted; };
+struct EnumerationSummary { EnumerationKind kind; uint64_t emitted; bool ample_pruned = false; };
 EnumerationKind classify_enumeration(const sys_state& source,
     const std::vector<ActorAction>& actors, bool may_expand);
 using EdgeCallback = std::function<void(const ActorAction&, int, int, const TransitionResult&)>;

@@ -203,8 +203,9 @@ void handle_auto_choice()
   }
 }
 
-int exec_once(const sys_state &s, syscall_info &info)
+int exec_once(const sys_state &s, syscall_info &info, bool *out_all_local = nullptr)
 {
+  if (out_all_local) *out_all_local = false;
   ExecutionEngine* engine = exec::get_engine();
   if (!engine) {
     LOG_ERROR("ExecutionEngine not initialized");
@@ -212,6 +213,7 @@ int exec_once(const sys_state &s, syscall_info &info)
   }
 
   ExecResult result = engine->execute_step(s, info);
+  if (out_all_local) *out_all_local = result.all_local;
 
   switch (result.status) {
     case ExecStatus::EXIT:
@@ -351,6 +353,31 @@ std::vector<ActorAction> enabled_actor_actions(const sys_state& source) {
   return result;
 }
 
+std::vector<ActorAction> enumerated_actor_actions(const sys_state& source) {
+  auto actions = enabled_actor_actions(source);
+  if (!detsim::search::search_config().symmetry || actions.size() <= 1)
+    return actions;
+  std::vector<int> rep(NP, -1);
+  for (int p = 0; p < NP; ++p) {
+    for (int q = 0; q < p; ++q) {
+      if (source.status[p] == source.status[q] &&
+          source.ts_hash[p] == source.ts_hash[q] &&
+          source.user_state[p] == source.user_state[q]) {
+        rep[p] = q;
+        break;
+      }
+    }
+  }
+  std::vector<ActorAction> filtered;
+  filtered.reserve(actions.size());
+  for (const auto& action : actions) {
+    if (action.process >= 0 && action.process < NP && rep[action.process] >= 0)
+      continue;
+    filtered.push_back(action);
+  }
+  return filtered;
+}
+
 TransitionResult state_transition(const sys_state &source_state,
                                   int process_index, int requested_thread, TransitionAction action)
 {
@@ -408,6 +435,7 @@ TransitionResult state_transition(const sys_state &source_state,
   int thread_idx = ptmc_state.current_thread_idx[process_index];
   syscall_info executed = new_syscalls[process_index][thread_idx];
   int ckpt;
+  bool step_all_local = false;
   // A pending completion/timeout does not pass through syscall choice discovery.
   // Every action starts without the previous actor's cardinality, while an
   // explicit preset remains available to this action's actual syscall handler.
@@ -429,7 +457,7 @@ TransitionResult state_transition(const sys_state &source_state,
     ckpt = CKPT_YES;
   } else {
     detsim::profile::Scope syscall_scope(detsim::profile::kSyscall);
-    ckpt = exec_once(source_state, executed);
+    ckpt = exec_once(source_state, executed, &step_all_local);
   }
   if (ckpt == CKPT_DISCARD) {
     // Discard means no guest step ran and tracee images remain identical to
@@ -520,6 +548,11 @@ TransitionResult state_transition(const sys_state &source_state,
   result.save_time =
       std::chrono::duration_cast<std::chrono::microseconds>(t4 - t3);
   result.code = static_cast<TransitionResultCode>(ckpt);
+  result.last_step_was_local =
+      (action == TransitionAction::Normal) &&
+      step_all_local &&
+      (ptmc_state.n_choose <= 1) &&
+      (ckpt == CKPT_YES);
 
   // add to state tree for future exploration
   {
