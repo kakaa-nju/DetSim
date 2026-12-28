@@ -343,6 +343,10 @@ typedef struct sys_state
   int status[NP];           // Per-process status (running/exited/etc)
   int error_bound = kInitialModelBudget;  // Runtime statistic; not identity.
   bool property_failed = false; // Absorbing property-monitor failure state.
+  uint32_t faults_used = 0;     // Number of fault branches taken along this path.
+  uint32_t crashes_used = 0;    // Number of crash events injected along this path.
+  uint64_t abstract_hash = 0;   // Reserved for Milestone 3 abstraction hashing.
+  bool has_abstract_hash = false;
   /* Opaque per-tracee shadow state supplied by the user's UserState plugin.
    * Captured and restored with the checkpoint; part of state identity. */
   std::array<std::vector<uint8_t>, NP> user_state{};

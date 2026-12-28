@@ -5,8 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <optional>
+#include <string>
 #include <sys/types.h>
 #include <sys/time.h>
+#include <utility>
+#include <vector>
 
 struct syscall_info;
 
@@ -65,6 +68,9 @@ typedef choose_out *(*choose_func)(int pid, int choice, const choose_in &in);
 
 /* Per-syscall outcomes of the configured ChoosePoint entries. */
 extern int choose_many[450];
+/* Optional caller-symbol filters per ChoosePoint syscall. */
+extern std::vector<std::string> choose_caller_names[450];
+extern std::vector<std::pair<uintptr_t, uintptr_t>> choose_caller_ranges[450];
 /* Resolved choose_<syscall> symbols of the configured ChooseFunc plugin. */
 extern choose_func choose_syswhat[450];
 

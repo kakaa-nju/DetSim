@@ -103,7 +103,8 @@ void report_identity_variants(pid_t pid, hash_type committed,
 
 bool page_capture_enabled() {
     const char* mode=getenv("DETSIM_SNAPSHOT_BACKEND");
-    if (!mode || !strcmp(mode,"full")) return false;
+    if (!mode || mode[0] == '\0') return sysconf(_SC_PAGESIZE) == 4096;
+    if (!strcmp(mode,"full")) return false;
     if (strcmp(mode,"pages") && strcmp(mode,"verify-pages"))
         throw std::runtime_error("Invalid DETSIM_SNAPSHOT_BACKEND");
     return true;

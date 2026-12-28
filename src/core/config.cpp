@@ -15,6 +15,8 @@
 #include "state/state_store.h"
 #include "user_plugin.h"
 #include "runtime_profile.h"
+#include "search/search_config.h"
+#include "dwarf_info.h"
 #include <filesystem>
 #include <limits>
 #include <new>
@@ -274,6 +276,55 @@ static void parse_choose_points(const json &cfg)
        * that detsim cannot materialize, with the syscall name in the error. */
       choose_many[nr] = count;
     }
+
+    if (nr >= 0 && (cp.contains("callers") || cp.contains("caller")))
+    {
+      if (cp.contains("callers") && cp.contains("caller"))
+        throw std::runtime_error("ChoosePoint cannot specify both 'caller' and 'callers'");
+      if (cp.contains("caller"))
+      {
+        if (!cp["caller"].is_string())
+          throw std::runtime_error("ChoosePoint 'caller' must be a string");
+        const std::string sym = cp["caller"].get<std::string>();
+        if (sym.empty())
+          throw std::runtime_error("ChoosePoint 'caller' must be non-empty");
+        choose_caller_names[nr].push_back(sym);
+      }
+      else
+      {
+        if (!cp["callers"].is_array())
+          throw std::runtime_error("ChoosePoint 'callers' must be an array of strings");
+        for (const auto &entry : cp["callers"])
+        {
+          if (!entry.is_string())
+            throw std::runtime_error("ChoosePoint 'callers' entry must be a string");
+          const std::string sym = entry.get<std::string>();
+          if (sym.empty())
+            throw std::runtime_error("ChoosePoint 'callers' entry must be non-empty");
+          choose_caller_names[nr].push_back(sym);
+        }
+      }
+    }
+  }
+}
+
+void resolve_choose_point_callers()
+{
+  for (int nr = 0; nr < 450; ++nr)
+  {
+    choose_caller_ranges[nr].clear();
+    if (choose_caller_names[nr].empty())
+      continue;
+    for (const auto &sym : choose_caller_names[nr])
+    {
+      uintptr_t start = 0, end = 0;
+      if (!dwarf_find_symbol_range(sym, start, end))
+        throw std::runtime_error("ChoosePoint caller symbol not found: " + sym);
+      choose_caller_ranges[nr].emplace_back(start, end);
+      LOG_INFO("ChoosePoint syscall %d caller %s -> [0x%lx, 0x%lx)",
+               nr, sym.c_str(), static_cast<unsigned long>(start),
+               static_cast<unsigned long>(end));
+    }
   }
 }
 
@@ -343,6 +394,7 @@ void read_config(const char *cfg_file)
   parse_fsmap(cfg, cfg_dir);
   parse_assertions(cfg);
   detsim::configure_runtime_profile(cfg.value("RuntimeProfile", json::object()));
+  detsim::search::configure_search_config(cfg);
   parse_user_plugins(cfg, cfg_dir);
   parse_choose_points(cfg);
 
@@ -385,6 +437,9 @@ void read_config(const char *cfg_file)
   model["Choices"] = json::object();
   for (int nr = 0; nr < 450; ++nr)
     if (choose_many[nr]) model["Choices"][std::to_string(nr)] = choose_many[nr];
+  model["ChoiceCallers"] = json::object();
+  for (int nr = 0; nr < 450; ++nr)
+    if (!choose_caller_names[nr].empty()) model["ChoiceCallers"][std::to_string(nr)] = choose_caller_names[nr];
   std::vector<std::string> assertions(ptmc_state.assertions.begin(), ptmc_state.assertions.end());
   std::sort(assertions.begin(), assertions.end());
   model["Assertions"] = assertions;
@@ -393,6 +448,7 @@ void read_config(const char *cfg_file)
   model["user_plugins"] = cfg.value("UserCheck", std::string{}) + "|" +
       cfg.value("UserState", std::string{}) + "|" + cfg.value("ChooseFunc", std::string{});
   model["runtime"] = detsim::runtime_profile_identity();
+  model["search"] = detsim::search::search_config_identity();
   const auto canonical = model.dump();
   char identity[40];
   snprintf(identity, sizeof(identity), "detsim-model-v1:%016llx",

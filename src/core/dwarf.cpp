@@ -17,6 +17,9 @@
 #include <gelf.h>
 #include <libdwarf/libdwarf.h>
 #include <stack>
+#include <sys/ptrace.h>
+#include <sys/uio.h>
+#include <sys/user.h>
 #include <unistd.h>
 #include <unordered_set>
 
@@ -1286,6 +1289,124 @@ static std::string get_elf_symbol_type(const char *symname)
   }
 
   return "";
+}
+
+bool dwarf_find_symbol_range(const std::string &name, uintptr_t &start,
+                             uintptr_t &end)
+{
+  if (name.empty() || current_elf_path.empty())
+    return false;
+  auto lib_it = elf_library_cache.find(current_elf_path);
+  if (lib_it == elf_library_cache.end())
+    return false;
+  const auto &syms = lib_it->second.symbols;
+  auto sym_it = syms.find(name);
+  if (sym_it == syms.end() || sym_it->second.type != STT_FUNC ||
+      sym_it->second.address == 0)
+    return false;
+
+  start = sym_it->second.address;
+  if (sym_it->second.size > 0)
+  {
+    end = start + sym_it->second.size;
+  }
+  else
+  {
+    uintptr_t next_addr = 0;
+    for (const auto &[other_name, other] : syms)
+    {
+      (void)other_name;
+      if (other.type != STT_FUNC || other.address <= start)
+        continue;
+      if (next_addr == 0 || other.address < next_addr)
+        next_addr = other.address;
+    }
+    end = next_addr > start ? next_addr : start + 4096;
+  }
+  return end > start;
+}
+
+bool dwarf_caller_matches(
+    pid_t pid, const std::vector<std::pair<uintptr_t, uintptr_t>> &ranges,
+    int max_frames)
+{
+  if (pid <= 0 || ranges.empty() || max_frames < 0)
+    return false;
+
+  auto in_ranges = [&](uintptr_t addr) {
+    for (const auto &[s, e] : ranges)
+    {
+      if (addr >= s && addr < e)
+        return true;
+    }
+    return false;
+  };
+
+  user_regs_struct regs{};
+  if (ptrace(PTRACE_GETREGS, pid, nullptr, &regs) != 0)
+    return false;
+
+  // 1. Check current PC (typically inside libc wrapper at syscall entry).
+  if (in_ranges(regs.rip))
+    return true;
+
+  // 2. Fast frame-pointer ($rbp chain) walk via process_vm_readv.
+  uintptr_t rbp = regs.rbp;
+  for (int depth = 0; depth < max_frames; ++depth)
+  {
+    if (rbp == 0 || (rbp & 0x7u) != 0)
+      break;
+    uintptr_t frame[2] = {0, 0};
+    struct iovec local{frame, sizeof(frame)};
+    struct iovec remote{reinterpret_cast<void *>(rbp), sizeof(frame)};
+    const ssize_t n = process_vm_readv(pid, &local, 1, &remote, 1, 0);
+    if (n != static_cast<ssize_t>(sizeof(frame)))
+      break;
+    const uintptr_t next_rbp = frame[0];
+    const uintptr_t ret_pc = frame[1];
+    if (ret_pc == 0)
+      break;
+    if (in_ranges(ret_pc) || (ret_pc > 0 && in_ranges(ret_pc - 1)))
+      return true;
+    if (next_rbp <= rbp)
+      break;
+    rbp = next_rbp;
+  }
+
+  // 3. Fallback to libunwind-ptrace when frame pointers are omitted.
+  unw_addr_space_t as = unw_create_addr_space(&_UPT_accessors, 0);
+  if (!as)
+    return false;
+  void *ui = _UPT_create(pid);
+  if (!ui)
+  {
+    unw_destroy_addr_space(as);
+    return false;
+  }
+
+  bool matched = false;
+  unw_cursor_t cursor;
+  if (unw_init_remote(&cursor, as, ui) >= 0)
+  {
+    for (int depth = 0; depth <= max_frames; ++depth)
+    {
+      unw_word_t pc = 0;
+      if (unw_get_reg(&cursor, UNW_REG_IP, &pc) != 0 || pc == 0)
+        break;
+      const uintptr_t addr = static_cast<uintptr_t>(pc);
+      if (in_ranges(addr) || (depth > 0 && in_ranges(addr - 1)))
+      {
+        matched = true;
+        break;
+      }
+      if (unw_step(&cursor) <= 0)
+        break;
+    }
+  }
+
+  _UPT_destroy(ui);
+  unw_destroy_addr_space(as);
+  return matched;
 }
 
 /* ======================================================================

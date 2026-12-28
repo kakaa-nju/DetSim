@@ -9,6 +9,7 @@
 #include <string_view>
 #include "user_plugin.h"
 #include "search/compatibility.h"
+#include "search/search_config.h"
 #include "common.h"
 #include "dwarf_info.h"
 #include "runtime_profile.h"
@@ -71,11 +72,37 @@ static const char *choice_syscall_name(int nr)
   return nr >= 0 && nr < 450 && syscalls[nr] ? syscalls[nr] : "unknown";
 }
 
+static pid_t current_actor_physical_tid()
+{
+  const int proc = ptmc_state.cursor;
+  if (proc < 0 || proc >= NP)
+    return -1;
+  const auto &child = ptmc_state.running_state.child[proc];
+  const int tidx = ptmc_state.current_thread_idx[proc];
+  if (tidx >= 0 && tidx < static_cast<int>(child.threads.size()) &&
+      child.threads[tidx].physical_tid > 0)
+    return child.threads[tidx].physical_tid;
+  return pids[proc];
+}
+
 int analyze_choose(struct syscall_info &info)
 {
   const int nr = info.nr;
   if (nr < 0 || nr >= 450)
     return 0;
+
+  if (!choose_caller_names[nr].empty())
+  {
+    const pid_t tid = current_actor_physical_tid();
+    if (!dwarf_caller_matches(tid, choose_caller_ranges[nr]))
+      return 0;
+  }
+
+  const auto &scfg = detsim::search::search_config();
+  const bool budget_exhausted =
+      scfg.fault_budget >= 0 &&
+      ptmc_state.running_state.faults_used >=
+          static_cast<uint32_t>(scfg.fault_budget);
 
   /* recvfrom owns its candidate enumeration: one branch per queued datagram
    * plus one timeout branch. A ChooseFunc cannot change this count. */
@@ -84,6 +111,8 @@ int analyze_choose(struct syscall_info &info)
     const int choices = emu_recvfrom_get_choices(static_cast<int>(info.args[0]));
     if (choices > kMaxSyscallChoices)
       throw std::runtime_error("recvfrom choice count exceeds the supported limit");
+    if (budget_exhausted && choices > 1)
+      return choices - 1;
     return choices;
   }
 
@@ -97,6 +126,8 @@ int analyze_choose(struct syscall_info &info)
   if (emu_syscall_uses_generic_choice(nr) && !choose_syswhat[nr])
     throw std::runtime_error("Syscall " + std::string(choice_syscall_name(nr)) +
                              " requires a ChooseFunc choose_ handler");
+  if (budget_exhausted && count > 1)
+    return 1;
   return count;
 }
 
@@ -400,6 +431,16 @@ TransitionResult state_transition(const sys_state &source_state,
     detsim::profile::Scope syscall_scope(detsim::profile::kSyscall);
     ckpt = exec_once(source_state, executed);
   }
+  if (ckpt == CKPT_DISCARD) {
+    // Discard means no guest step ran and tracee images remain identical to
+    // source_state; skip snapshot capture, assertions, commit, and tree add.
+    ptmc_state.running_state = source_state;
+    result.new_state = source_state;
+    result.code = CKPT_DISCARD;
+    result.property_violation = source_state.property_failed;
+    result.save_time = std::chrono::microseconds(0);
+    return result;
+  }
   detsim::search::audit::syscall(action == TransitionAction::Timeout ? DETSIM_CHOICE_TIMEOUT : executed.nr);
   const int transition_choice = action == TransitionAction::Timeout ? DETSIM_CHOICE_TIMEOUT :
       (ptmc_state.n_choose ? ptmc_state.choose : -1);
@@ -446,8 +487,28 @@ TransitionResult state_transition(const sys_state &source_state,
     const detsim::profile::DetailScope user_state_scope(detsim::profile::kUserStateCapture);
     result.new_state.capture_user_state();
   }
-  // Property result and user state are committed with the product-state identity.
+  // Property result, fault accounting, and user state are committed with the
+  // product-state identity.
   result.new_state.property_failed = result.property_violation;
+  const auto &scfg = detsim::search::search_config();
+  if (scfg.fault_budget >= 0 && action != TransitionAction::Timeout &&
+      ptmc_state.n_choose > 0 && transition_choice >= 0)
+  {
+    const bool budget_exhausted =
+        source_state.faults_used >= static_cast<uint32_t>(scfg.fault_budget);
+    bool fault_taken = false;
+    if (!budget_exhausted)
+    {
+      if (executed.nr == SYS_recvfrom)
+        fault_taken = (ptmc_state.n_choose > 1 &&
+                       transition_choice == ptmc_state.n_choose - 1);
+      else if (executed.nr >= 0 && executed.nr < 450 &&
+               choose_many[executed.nr] > 0)
+        fault_taken = (transition_choice > 0);
+    }
+    if (fault_taken)
+      result.new_state.faults_used = source_state.faults_used + 1;
+  }
   {
     detsim::profile::Scope commit_scope(detsim::profile::kCheckpoint);
     const detsim::profile::DetailScope commit_detail(detsim::profile::kCommitMetadata);
@@ -1011,6 +1072,7 @@ int state_initialization()
    * check_assertions() below: a PIE symbol observed through its link-time vaddr
    * misses the captured ranges. */
   dwarf_relocate_symbols();
+  resolve_choose_point_callers();
 
   sys_state first_state(syscall_info, nullptr, false);
   first_state.model_identity = ptmc_state.model_identity;

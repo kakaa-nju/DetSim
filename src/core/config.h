@@ -18,6 +18,10 @@ void init_log(const char *log_file);
 /* Parse configuration file */
 void read_config(const char *cfg_file);
 
+/* Resolve ChoosePoint caller symbol names to runtime address ranges.
+ * Must be called after dwarf_relocate_symbols(). */
+void resolve_choose_point_callers();
+
 /* Parse command line arguments */
 void parse_args(int argc, char *argv[]);
 

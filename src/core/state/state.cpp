@@ -227,6 +227,8 @@ sys_state::sys_state(const struct syscall_info info[][MAX_THREADS_PER_PROCESS],
   error_bound = ptmc_state.error_bound;
   const auto& context = restored_source ? *restored_source : ptmc_state.running_state;
   property_failed = context.property_failed;
+  faults_used = context.faults_used;
+  crashes_used = context.crashes_used;
   user_state = context.user_state;
   model_identity = context.model_identity;
   // The product snapshot is one stopped cut: check every node before the
@@ -1834,6 +1836,9 @@ hash_type tracee_state::capture_stopped(pid_t pid, hash_type comparison_hash)
         normalized_metadata.size());
     const auto hash = save_paged_snapshot(pid, regions, metadata, maps_text, regs,
                               comparison_hash, normalized_span);
+    LOG_DEBUG("StateStore saved hash %016lx, backend=pages, regions=%zu, tstate=%zu, "
+              "maps=%zu",
+              hash, regions.size(), tstate_data.size(), maps_text.size());
     remember_thread_bindings(pid, hash, *this);
     detsim::resident::publish(pid, hash, brk);
     return hash;

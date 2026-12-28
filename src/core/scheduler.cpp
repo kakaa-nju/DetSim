@@ -1027,6 +1027,10 @@ static void require_same_product_state(const sys_state& reopened,
                                        const sys_state& captured)
 {
   bool equal = reopened.property_failed == captured.property_failed &&
+               reopened.faults_used == captured.faults_used &&
+               reopened.crashes_used == captured.crashes_used &&
+               reopened.abstract_hash == captured.abstract_hash &&
+               reopened.has_abstract_hash == captured.has_abstract_hash &&
                reopened.model_identity == captured.model_identity;
   for (int node = 0; node < NP; ++node)
     equal = equal && reopened.ts_hash[node] == captured.ts_hash[node] &&
