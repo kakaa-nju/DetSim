@@ -17,8 +17,12 @@
 #include <optional>
 #include "futexstate.h"
 
-/* Explicit manual timeout transition; ordinary transitions retain -1/choices. */
-enum { DETSIM_CHOICE_TIMEOUT = -2 };
+/* Explicit manual timeout/crash transitions; ordinary transitions retain -1/choices. */
+enum {
+  DETSIM_CHOICE_TIMEOUT = -2,
+  DETSIM_CHOICE_CRASH_CLEAN = -3,
+  DETSIM_CHOICE_CRASH_POWERLOSS = -4
+};
 
 /* The model budget counts approximation actions. Spending beyond the initial
  * budget saturates at zero: it is reported, never enforced, and never causes a
@@ -280,6 +284,9 @@ typedef struct tracee_state
 
   /* Recover memory and registers */
   void recover_mem_reg_snapshot(std::vector<maps_item> &maps, hash_type ts_hash, int pid) const;
+
+  /* Restore only node `index`'s process image from `hash` without touching other nodes. */
+  void recover_single_node(int index, hash_type hash) const;
 
   /* ---------------------------------------------------------
    * Thread Recovery Helpers

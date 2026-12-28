@@ -103,8 +103,10 @@ int load_exec_store(TransitionAction action)
   // The requested action decides the transition; a timeout step targets the
   // selected actor exactly like an automatic-search timeout action.
   const int thread = ptmc_state.current_thread_idx[index];
-  TransitionResult result = state_transition(s, index,
-      action == TransitionAction::Timeout ? thread : -1, action);
+  const int req_thread = action == TransitionAction::Timeout ? thread :
+                         (action == TransitionAction::CrashClean ||
+                          action == TransitionAction::CrashPowerLoss) ? 0 : -1;
+  TransitionResult result = state_transition(s, index, req_thread, action);
   poll_status_monitor();
 
   // Check if the current thread is blocked

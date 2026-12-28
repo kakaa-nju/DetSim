@@ -338,7 +338,7 @@ int emu_fsync(int fd) {
   if (!manager.is_allocated(fd)) return -EBADF;
   if (manager.get_fd_type(fd)!=FdType::FILE) return -EINVAL;
   require_file(fd);
-  return 0;
+  return files().do_fsync(fd);
 }
 int emu_fdatasync(int fd) {return emu_fsync(fd);}
 int emu_ioctl(int fd, unsigned long request, void* argument) {

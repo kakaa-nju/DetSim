@@ -1586,6 +1586,20 @@ void tracee_state::recover_stopped(int index, hash_type ts_hash) const
   restore_thread_registers(main_pid);
 }
 
+void tracee_state::recover_single_node(int index, hash_type ts_hash) const
+{
+  (void)discard_zero_guards();
+  tracee_state resolved = *this;
+  prepare_thread_pool(index, ptmc_state.running_state.child[index]);
+  resolved.bind_threads_for_restore(index, ts_hash);
+  ptmc_state.tracee_image_dirty[index] = true;
+  restore_thread_signal_masks(index, resolved);
+  normalize_thread_pool_for_restore(index);
+  resolved.recover_stopped(index, ts_hash);
+  detsim::threadbarrier::commit(index);
+  detsim::resident::invalidate(ptmc_state.pids[index]);
+}
+
 void tracee_state::restore_resources(int index) const
 {
   for (int t = 0; t < MAX_THREADS_PER_PROCESS; ++t) {

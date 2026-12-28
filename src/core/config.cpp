@@ -178,6 +178,8 @@ static void parse_fsmap(const json &cfg, const fs::path &cfg_dir)
   }
 
   // Initialize per-node filesystem state
+  const auto &scfg = detsim::search::search_config();
+  const bool enable_durability = scfg.crash.enabled && scfg.crash.power_loss;
   for (int i = 0; i < NP; i++)
   {
     if (!mappings.empty())
@@ -186,6 +188,11 @@ static void parse_fsmap(const json &cfg, const fs::path &cfg_dir)
     }
     ptmc_state.fs_states[i].set_cwd(workdir);
     ptmc_state.fs_states[i].capture_executable(ptmc_state.tracee[i].executable);
+    if (enable_durability)
+    {
+      ptmc_state.fs_states[i].track_durability = true;
+      ptmc_state.fs_states[i].durable_filesystem = ptmc_state.fs_states[i].filesystem;
+    }
   }
 }
 
@@ -393,10 +400,10 @@ void read_config(const char *cfg_file)
   // Parse all sections
   parse_tracees(cfg, cfg_dir);
   parse_addrs(cfg);
+  detsim::search::configure_search_config(cfg);
   parse_fsmap(cfg, cfg_dir);
   parse_assertions(cfg);
   detsim::configure_runtime_profile(cfg.value("RuntimeProfile", json::object()));
-  detsim::search::configure_search_config(cfg);
   parse_user_plugins(cfg, cfg_dir);
   parse_choose_points(cfg);
 

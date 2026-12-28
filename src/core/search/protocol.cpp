@@ -248,12 +248,16 @@ Message decode(Reader& in, Type type) {
             if (process > INT32_MAX || thread > INT32_MAX) fail("Invalid worker protocol actor");
             edge.actor.process = int(process); edge.actor.thread = int(thread);
             const auto action = in.scalar<uint8_t>();
-            if (action > uint8_t(TransitionAction::Timeout)) fail("Invalid worker protocol action");
+            if (action > uint8_t(TransitionAction::CrashPowerLoss)) fail("Invalid worker protocol action");
             edge.actor.action = TransitionAction(action);
             const auto choice = in.scalar<uint32_t>();
-            if (choice > INT32_MAX && choice != uint32_t(-1) && choice != uint32_t(-2))
+            if (choice > INT32_MAX &&
+                choice != uint32_t(DETSIM_CHOICE_TIMEOUT) &&
+                choice != uint32_t(DETSIM_CHOICE_CRASH_CLEAN) &&
+                choice != uint32_t(DETSIM_CHOICE_CRASH_POWERLOSS) &&
+                choice != uint32_t(-1))
                 fail("Invalid worker protocol choice");
-            edge.choice = choice == uint32_t(-1) ? -1 : choice == uint32_t(-2) ? -2 : int(choice);
+            edge.choice = static_cast<int32_t>(choice);
             edge.choice_count = in.scalar<uint32_t>();
             if (edge.choice_count > INT32_MAX) fail("Invalid worker protocol choice count");
             edge.property_violation = in.boolean();

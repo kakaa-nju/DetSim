@@ -42,6 +42,7 @@ int cmd_rand(char *args);
 int cmd_guided(char *args);
 int cmd_pct(char *args);
 int cmd_hybrid(char *args);
+int cmd_crash(char *args);
 int cmd_q(char *args);
 int cmd_si(char *args);
 int cmd_sw(char *args);

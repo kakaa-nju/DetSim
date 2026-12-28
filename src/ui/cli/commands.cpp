@@ -182,6 +182,7 @@ static CommandEntry cmd_table[] = {
     {"guided", "Perform novelty-guided priority search [depth] [--max-states N] [--quiet]", cmd_guided},
     {"pct", "Perform PCT walk search <depth> <bug_depth> [runs] [--seed S] [--quiet]", cmd_pct},
     {"hybrid", "Two-stage PCT + BFS search <walk_depth> <bug_depth> <walks> <bfs_depth> [--max-waypoints W] [--seed S] [--quiet]", cmd_hybrid},
+    {"crash", "Crash and restart node <node> [clean|powerloss]", cmd_crash},
     {"q", "Exit ptraceMC", cmd_q},
     {"si", "Step selected actor [NONNEGATIVE_CHOICE|timeout]", cmd_si},
     {"sw", "Switch control focus on the n-th process", cmd_sw},
@@ -883,6 +884,35 @@ int cmd_hybrid(char *args) {
     return exec_hybrid(static_cast<int>(pos[0]), static_cast<int>(pos[1]),
                        static_cast<int>(pos[2]), static_cast<int>(pos[3]),
                        max_waypoints, seed);
+}
+
+int cmd_crash(char *args) {
+    const char *usage = "Usage: crash <node> [clean|powerloss]\n";
+    std::istringstream input(args ? args : "");
+    std::string node_str, mode_str;
+    if (!(input >> node_str)) {
+        detsim::ui::ui_printf("%s", usage);
+        return 1;
+    }
+    int node = -1;
+    const auto r = std::from_chars(node_str.data(), node_str.data() + node_str.size(), node);
+    if (r.ec != std::errc{} || r.ptr != node_str.data() + node_str.size() ||
+        node < 0 || node >= NP) {
+        detsim::ui::ui_printf("Invalid node index (expected 0..%d)\n", NP - 1);
+        return 1;
+    }
+    bool power_loss = false;
+    if (input >> mode_str) {
+        if (mode_str == "clean") power_loss = false;
+        else if (mode_str == "powerloss") power_loss = true;
+        else { detsim::ui::ui_printf("%s", usage); return 1; }
+        std::string extra;
+        if (input >> extra) { detsim::ui::ui_printf("%s", usage); return 1; }
+    }
+    ptmc_state.cursor = node;
+    const int rc = load_exec_store(power_loss ? TransitionAction::CrashPowerLoss
+                                              : TransitionAction::CrashClean);
+    return rc < 0 ? 1 : 0;
 }
 
 /* ======================================================================

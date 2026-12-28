@@ -510,7 +510,9 @@ Report run_parallel(const sys_state& root, const Options& options) {
                     require(edge->lease_id == ticket.lease_id && edge->source == ticket.state && ticket.may_expand,
                             "Worker edge source/lease mismatch");
                     require(worker.actors.count(action_key(edge->actor)), "Worker edge actor is not enabled at source");
-                    require((edge->actor.action == TransitionAction::Timeout && edge->choice == -2) ||
+                    require((edge->actor.action == TransitionAction::Timeout && edge->choice == DETSIM_CHOICE_TIMEOUT) ||
+                            (edge->actor.action == TransitionAction::CrashClean && edge->choice == DETSIM_CHOICE_CRASH_CLEAN) ||
+                            (edge->actor.action == TransitionAction::CrashPowerLoss && edge->choice == DETSIM_CHOICE_CRASH_POWERLOSS) ||
                             (edge->actor.action == TransitionAction::Normal && edge->choice >= -1), "Invalid worker edge choice");
                     require(edge->result_code >= CKPT_NO && edge->result_code <= CKPT_STOP,
                             "Invalid/discarded worker edge result");
@@ -538,7 +540,9 @@ Report run_parallel(const sys_state& root, const Options& options) {
                     journal->write({{"event","edge"},{"worker",worker.id},{"lease",ticket.lease_id},
                                    {"source",edge->source},{"target",edge->target},{"process",edge->actor.process},
                                    {"thread",edge->actor.thread},{"choice",edge->choice},{"choice_count",edge->choice_count},
-                                   {"action",edge->actor.action == TransitionAction::Timeout ? "timeout" : "normal"},
+                                   {"action",edge->actor.action == TransitionAction::Timeout ? "timeout" :
+                                             edge->actor.action == TransitionAction::CrashClean ? "clean_crash" :
+                                             edge->actor.action == TransitionAction::CrashPowerLoss ? "powerloss_crash" : "normal"},
                                    {"result_code",edge->result_code},{"violation",edge->property_violation}});
                     // A validated counterexample is existential evidence. It
                     // survives loss of the worker before its completion receipt;

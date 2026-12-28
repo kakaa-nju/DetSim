@@ -412,34 +412,52 @@ std::vector<ActorAction> enabled_actor_actions(const sys_state& source) {
 
   std::vector<ActorAction> result;
   result.reserve(normal_actions.size() + timeout_actions.size());
-  if (!scfg.idle_suppress) {
+  if (scfg.idle_suppress) {
+    if (!normal_actions.empty()) {
+      result = std::move(normal_actions);
+      for (const auto& tc : timeout_actions) {
+        if (!tc.is_idle)
+          result.push_back(tc.action);
+      }
+    } else if (!timeout_actions.empty()) {
+      timeval earliest = timeout_actions[0].target;
+      for (size_t i = 1; i < timeout_actions.size(); ++i) {
+        const auto& t = timeout_actions[i].target;
+        if (t.tv_sec < earliest.tv_sec ||
+            (t.tv_sec == earliest.tv_sec && t.tv_usec < earliest.tv_usec)) {
+          earliest = t;
+        }
+      }
+      for (const auto& tc : timeout_actions) {
+        if (tc.target.tv_sec == earliest.tv_sec && tc.target.tv_usec == earliest.tv_usec)
+          result.push_back(tc.action);
+      }
+    }
+  } else {
     result = std::move(normal_actions);
     for (const auto& tc : timeout_actions)
       result.push_back(tc.action);
-    return result;
   }
 
-  if (!normal_actions.empty()) {
-    result = std::move(normal_actions);
-    for (const auto& tc : timeout_actions) {
-      if (!tc.is_idle)
-        result.push_back(tc.action);
-    }
-    return result;
-  }
-
-  if (!timeout_actions.empty()) {
-    timeval earliest = timeout_actions[0].target;
-    for (size_t i = 1; i < timeout_actions.size(); ++i) {
-      const auto& t = timeout_actions[i].target;
-      if (t.tv_sec < earliest.tv_sec ||
-          (t.tv_sec == earliest.tv_sec && t.tv_usec < earliest.tv_usec)) {
-        earliest = t;
-      }
-    }
-    for (const auto& tc : timeout_actions) {
-      if (tc.target.tv_sec == earliest.tv_sec && tc.target.tv_usec == earliest.tv_usec)
-        result.push_back(tc.action);
+  // Append crash-and-restart actions when enabled and within crash/fault budgets.
+  if (scfg.crash.enabled &&
+      source.crashes_used < scfg.crash.max_crashes &&
+      (scfg.fault_budget < 0 ||
+       source.faults_used < static_cast<uint32_t>(scfg.fault_budget))) {
+    auto emit_for_node = [&](int p) {
+      if (p < 0 || p >= NP || DISDEAD(source.status[p]))
+        return;
+      if (scfg.crash.clean)
+        result.push_back({p, 0, TransitionAction::CrashClean});
+      if (scfg.crash.power_loss)
+        result.push_back({p, 0, TransitionAction::CrashPowerLoss});
+    };
+    if (scfg.crash.nodes.empty()) {
+      for (int p = 0; p < NP; ++p)
+        emit_for_node(p);
+    } else {
+      for (int p : scfg.crash.nodes)
+        emit_for_node(p);
     }
   }
   return result;
@@ -470,6 +488,145 @@ std::vector<ActorAction> enumerated_actor_actions(const sys_state& source) {
   return filtered;
 }
 
+static TransitionResult execute_crash_restart(const sys_state &source_state,
+                                              int node, bool power_loss)
+{
+  if (node < 0 || node >= NP)
+    throw std::runtime_error("Crash restart node index out of range");
+  if (source_state.property_failed)
+    throw std::runtime_error("Cannot crash-restart a terminal property violation");
+  if (ptmc_state.initial_ts_hash[node] == 0)
+    throw std::runtime_error("Missing initial boot snapshot for crash restart");
+
+  TransitionResult result;
+  ptmc_state.cursor = node;
+  ptmc_state.n_choose = 0;
+
+  auto t1 = std::chrono::high_resolution_clock::now();
+  source_state.recover_running_state();
+  auto t2 = std::chrono::high_resolution_clock::now();
+  result.restore_time =
+      std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1);
+
+  // Close every open socket on `node` so connected peers observe TCP EOF.
+  std::vector<int> sock_fds;
+  for (const auto &[fd, sock] : ptmc_state.sock_states[node].sockets()) {
+    (void)sock;
+    sock_fds.push_back(fd);
+  }
+  for (int fd : sock_fds)
+    ptmc_state.sock_states[node].do_close(fd);
+
+  // Compute surviving VFS (durable snapshot on power loss, full VFS on clean crash).
+  FileSystemState surviving_fs = source_state.child[node].fs_state;
+  surviving_fs.apply_crash(power_loss, ptmc_state.initial_cwd[node]);
+  // Re-attach boot-time open descriptors (e.g. stdio fds 0/1/2) matching fresh_fd_mgr.
+  surviving_fs.open_files = ptmc_state.initial_boot_child[node].fs_state.open_files;
+
+  // Restore ONLY `node`'s process image to its boot snapshot.
+  ptmc_state.initial_boot_child[node].recover_single_node(
+      node, ptmc_state.initial_ts_hash[node]);
+
+  // Reinstall fresh FdManager, surviving VFS, clean SockState, and boot metadata.
+  auto fresh_fd_mgr =
+      std::make_shared<FdManager>(ptmc_state.initial_boot_child[node].fd_manager_state);
+  ptmc_state.fd_managers[node] = fresh_fd_mgr;
+  surviving_fs.set_fd_manager(fresh_fd_mgr);
+
+  SockState fresh_sock = ptmc_state.initial_boot_child[node].sock_state;
+  fresh_sock.set_fd_manager(fresh_fd_mgr);
+
+  ptmc_state.fs_states[node] = std::move(surviving_fs);
+  ptmc_state.sock_states[node] = std::move(fresh_sock);
+  ptmc_state.process_states[node] = ptmc_state.initial_boot_child[node].process_state;
+  ptmc_state.current_thread_idx[node] = 0;
+  ptmc_state.status[node] = 0;
+  memset(ptmc_state.thread_blocked[node], 0, sizeof(ptmc_state.thread_blocked[node]));
+  memset(ptmc_state.thread_exited[node], 0, sizeof(ptmc_state.thread_exited[node]));
+
+  tracee_state boot_child = ptmc_state.initial_boot_child[node];
+  boot_child.fs_state = ptmc_state.fs_states[node];
+  boot_child.sock_state = ptmc_state.sock_states[node];
+  boot_child.fd_manager_state = *fresh_fd_mgr;
+  boot_child.current_thread_idx = 0;
+  ptmc_state.running_state.child[node] = boot_child;
+  if (ThreadManager *tm = thread::get_manager(node))
+    tm->sync_from_tracee_state(ptmc_state.running_state.child[node]);
+
+  // Advance virtual clock monotonically by restart_delay_ms.
+  const int64_t delay_ms = detsim::search::search_config().crash.restart_delay_ms;
+  timeval next_tv = source_state.child[node].tv;
+  if (delay_ms > 0) {
+    int64_t total_us = static_cast<int64_t>(next_tv.tv_usec) + delay_ms * 1000LL;
+    next_tv.tv_sec += total_us / 1000000LL;
+    next_tv.tv_usec = static_cast<suseconds_t>(total_us % 1000000LL);
+  }
+  ptmc_state.time[node] = next_tv;
+  ptmc_state.tracee_image_dirty[node] = true;
+
+  // Prepare syscall_info table: peers keep theirs, restarted node resets to boot.
+  syscall_info new_syscalls[NP][MAX_THREADS_PER_PROCESS];
+  for (int i = 0; i < NP; ++i)
+    memcpy(new_syscalls[i], source_state.child[i].si,
+           sizeof(syscall_info) * MAX_THREADS_PER_PROCESS);
+  memcpy(new_syscalls[node], ptmc_state.initial_boot_child[node].si,
+         sizeof(syscall_info) * MAX_THREADS_PER_PROCESS);
+
+  // Propagate EOF readiness to peer nodes waiting on sockets to `node`.
+  refresh_pending_syscalls();
+
+  const int transition_choice =
+      power_loss ? DETSIM_CHOICE_CRASH_POWERLOSS : DETSIM_CHOICE_CRASH_CLEAN;
+  detsim::search::audit::syscall(transition_choice);
+
+  auto t3 = std::chrono::high_resolution_clock::now();
+  {
+    const detsim::profile::DetailScope capture_scope(detsim::profile::kCaptureTotal);
+    result.new_state = sys_state(new_syscalls, &source_state, false);
+  }
+  result.new_state.faults_used = source_state.faults_used + 1;
+  result.new_state.crashes_used = source_state.crashes_used + 1;
+
+  std::vector<std::string> failures;
+  {
+    const detsim::profile::DetailScope assertions_scope(detsim::profile::kCheckAssertions);
+    failures = check_assertions(result.new_state, node);
+  }
+  result.property_violation = !failures.empty();
+  {
+    const detsim::profile::DetailScope user_state_scope(detsim::profile::kUserStateCapture);
+    result.new_state.capture_user_state();
+  }
+  result.new_state.abstract_hash =
+      detsim::user_plugin::compute_abstract_state(result.new_state);
+  result.new_state.has_abstract_hash = true;
+  result.new_state.property_failed = result.property_violation;
+  {
+    detsim::profile::Scope commit_scope(detsim::profile::kCheckpoint);
+    const detsim::profile::DetailScope commit_detail(detsim::profile::kCommitMetadata);
+    result.new_state.commit_metadata();
+  }
+  report_property_failures(result.new_state, failures);
+  auto t4 = std::chrono::high_resolution_clock::now();
+  result.save_time =
+      std::chrono::duration_cast<std::chrono::microseconds>(t4 - t3);
+  result.code = CKPT_YES;
+  result.last_step_was_local = false;
+
+  {
+    const detsim::profile::DetailScope tree_scope(detsim::profile::kTreeAdd);
+    state_tree_add(source_state, result.new_state, node, transition_choice);
+  }
+  detsim::search::audit::edge(source_state.ss_hash, result.new_state.ss_hash,
+                              node, 0, transition_choice, 0,
+                              static_cast<int>(CKPT_YES),
+                              result.property_violation);
+  ptmc_state.running_state = result.new_state;
+  for (int i = 0; i < NP; ++i)
+    ptmc_state.tracee_image_dirty[i] = false;
+  return result;
+}
+
 TransitionResult state_transition(const sys_state &source_state,
                                   int process_index, int requested_thread, TransitionAction action)
 {
@@ -479,6 +636,11 @@ TransitionResult state_transition(const sys_state &source_state,
   }
   if (process_index < 0 || process_index >= NP)
     throw std::runtime_error("Transition process index out of range");
+  if (action == TransitionAction::CrashClean ||
+      action == TransitionAction::CrashPowerLoss) {
+    return execute_crash_restart(source_state, process_index,
+                                 action == TransitionAction::CrashPowerLoss);
+  }
   if (action != TransitionAction::Normal && action != TransitionAction::Timeout)
     throw std::runtime_error("Invalid transition action");
   if (action == TransitionAction::Timeout) {
@@ -1266,6 +1428,11 @@ int state_initialization()
   first_state.has_abstract_hash = true;
   first_state.property_failed = false;
   first_state.commit_metadata();
+  for (int node = 0; node < NP; ++node) {
+    ptmc_state.initial_ts_hash[node] = first_state.ts_hash[node];
+    ptmc_state.initial_boot_child[node] = first_state.child[node];
+    ptmc_state.initial_cwd[node] = first_state.child[node].fs_state.get_cwd();
+  }
   ptmc_state.running_state = first_state;
   for (int node=0; node<NP; ++node) ptmc_state.tracee_image_dirty[node]=false;
   return 0;

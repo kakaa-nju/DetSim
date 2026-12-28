@@ -1,0 +1,22 @@
+{
+  "Loglevel": 0,
+  "Nodes": 2,
+  "Tracee": [["./test", "0"], ["./test", "1"]],
+  "Addr": ["192.168.0.1", "192.168.0.2"],
+  "WorkingDir": "/",
+  "FSMap": [],
+  "UserCheck": "./check_plugin.so",
+  "CrashRestart": {
+    "enabled": true,
+    "clean": false,
+    "power_loss": true,
+    "nodes": [0],
+    "max_crashes": 1,
+    "restart_delay_ms": 100
+  },
+  "Search": {
+    "por": "ample",
+    "macro_step": true
+  },
+  "RuntimeProfile": {"fixed_layout": true, "startup_syscall": 11}
+}
