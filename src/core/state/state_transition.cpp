@@ -35,6 +35,8 @@
 #include "../engine/signal_handler.h"
 #include "../syscall/dispatcher.h"
 #include <fcntl.h>
+#include <filesystem>
+#include <limits.h>
 #include <readline/readline.h>
 #include <stddef.h>
 #include <string.h>
@@ -330,24 +332,114 @@ timeval timeout_action_clock(const sys_state& source,int process,int thread) {
   return pending_timeout_clock(child.tv,*pending.deadline);
 }
 
+static bool is_idle_poll_timeout(const tracee_state& child,
+                                 const PendingSyscall& pending,
+                                 int64_t threshold_ms)
+{
+  if (!pending.deadline.has_value())
+    return false;
+  switch (pending.nr) {
+    case SYS_epoll_wait:
+    case SYS_epoll_pwait:
+    case SYS_epoll_pwait2:
+    case SYS_poll:
+    case SYS_pselect6:
+    case SYS_nanosleep:
+    case SYS_clock_nanosleep:
+      break;
+    default:
+      return false;
+  }
+  const timeval target = pending_timeout_clock(child.tv, *pending.deadline);
+  const int64_t delta_us =
+      (static_cast<int64_t>(target.tv_sec) - static_cast<int64_t>(child.tv.tv_sec)) * 1000000LL +
+      (static_cast<int64_t>(target.tv_usec) - static_cast<int64_t>(child.tv.tv_usec));
+  return delta_us <= threshold_ms * 1000LL;
+}
+
 std::vector<ActorAction> enabled_actor_actions(const sys_state& source) {
   const detsim::profile::DetailScope enable_scope(detsim::profile::kEnableActions);
-  std::vector<ActorAction> result;
-  if (source.property_failed) return result;
+  const auto& scfg = detsim::search::search_config();
+  std::vector<ActorAction> normal_actions;
+  struct TimeoutCandidate {
+    ActorAction action;
+    timeval target;
+    bool is_idle;
+  };
+  std::vector<TimeoutCandidate> timeout_actions;
+  if (source.property_failed) return normal_actions;
+
   for (int process=0;process<NP;++process) {
     if (DISDEAD(source.status[process])) continue;
     const auto& child=source.child[process];
     child.validate_io_state();
+    int canonical_ready_slot = -1;
+    int canonical_fallback_slot = -1;
     for (size_t thread=0;thread<child.threads.size();++thread) {
       const auto& actor=child.threads[thread];
       if (!actor.alive) continue;
       if (!actor.pending_syscall || actor.pending_syscall->phase!=PendingPhase::Waiting) {
-        result.push_back({process,static_cast<int>(thread),TransitionAction::Normal});
+        const int slot = static_cast<int>(thread);
+        if (!scfg.mt_canonical) {
+          normal_actions.push_back({process, slot, TransitionAction::Normal});
+        } else if (scfg.mt_expose_threads.count(slot)) {
+          normal_actions.push_back({process, slot, TransitionAction::Normal});
+        } else {
+          if (actor.pending_syscall &&
+              (actor.pending_syscall->phase == PendingPhase::Ready ||
+               actor.pending_syscall->phase == PendingPhase::Retry)) {
+            if (canonical_ready_slot < 0)
+              canonical_ready_slot = slot;
+          } else if (canonical_fallback_slot < 0) {
+            canonical_fallback_slot = slot;
+          }
+        }
       } else if (actor.pending_syscall->deadline) {
-        try { (void)timeout_action_clock(source,process,thread); }
+        timeval target{};
+        try { target = timeout_action_clock(source,process,thread); }
         catch (const ActionRejected&) { continue; }
-        result.push_back({process,static_cast<int>(thread),TransitionAction::Timeout});
+        const bool is_idle = scfg.idle_suppress &&
+            is_idle_poll_timeout(child, *actor.pending_syscall, scfg.idle_poll_threshold_ms);
+        timeout_actions.push_back({{process,static_cast<int>(thread),TransitionAction::Timeout}, target, is_idle});
       }
+    }
+    if (scfg.mt_canonical) {
+      const int chosen = canonical_ready_slot >= 0 ? canonical_ready_slot : canonical_fallback_slot;
+      if (chosen >= 0)
+        normal_actions.push_back({process, chosen, TransitionAction::Normal});
+    }
+  }
+
+  std::vector<ActorAction> result;
+  result.reserve(normal_actions.size() + timeout_actions.size());
+  if (!scfg.idle_suppress) {
+    result = std::move(normal_actions);
+    for (const auto& tc : timeout_actions)
+      result.push_back(tc.action);
+    return result;
+  }
+
+  if (!normal_actions.empty()) {
+    result = std::move(normal_actions);
+    for (const auto& tc : timeout_actions) {
+      if (!tc.is_idle)
+        result.push_back(tc.action);
+    }
+    return result;
+  }
+
+  if (!timeout_actions.empty()) {
+    timeval earliest = timeout_actions[0].target;
+    for (size_t i = 1; i < timeout_actions.size(); ++i) {
+      const auto& t = timeout_actions[i].target;
+      if (t.tv_sec < earliest.tv_sec ||
+          (t.tv_sec == earliest.tv_sec && t.tv_usec < earliest.tv_usec)) {
+        earliest = t;
+      }
+    }
+    for (const auto& tc : timeout_actions) {
+      if (tc.target.tv_sec == earliest.tv_sec && tc.target.tv_usec == earliest.tv_usec)
+        result.push_back(tc.action);
     }
   }
   return result;
@@ -474,15 +566,23 @@ TransitionResult state_transition(const sys_state &source_state,
       (ptmc_state.n_choose ? ptmc_state.choose : -1);
   // Automatic execution may skip a blocked/exited thread. Attribute the
   // completed syscall to the actor that actually ran, preserving other slots.
+  const bool mt_canon = detsim::search::search_config().mt_canonical;
   thread_idx = ptmc_state.current_thread_idx[process_index];
-  if (requested_thread>=0 && thread_idx!=requested_thread)
+  if (!mt_canon && requested_thread>=0 && thread_idx!=requested_thread)
     throw std::runtime_error("Explicit transition actor changed during execution");
-  new_syscalls[process_index][thread_idx] = executed;
-  // A modeled clone publishes a stopped logical child during this transition.
-  // Carry its initial child-side syscall result into the candidate snapshot.
   const auto& runtime_child=ptmc_state.running_state.child[process_index];
-  for (size_t slot=source_state.child[process_index].threads.size(); slot<runtime_child.threads.size(); ++slot)
-    new_syscalls[process_index][slot]=runtime_child.si[slot];
+  if (thread_idx >= 0 && thread_idx < MAX_THREADS_PER_PROCESS)
+    new_syscalls[process_index][thread_idx] = executed;
+  if (mt_canon) {
+    const size_t limit = std::min(runtime_child.threads.size(), size_t(MAX_THREADS_PER_PROCESS));
+    for (size_t slot = 0; slot < limit; ++slot)
+      new_syscalls[process_index][slot] = runtime_child.si[slot];
+  } else {
+    // A modeled clone publishes a stopped logical child during this transition.
+    // Carry its initial child-side syscall result into the candidate snapshot.
+    for (size_t slot=source_state.child[process_index].threads.size(); slot<runtime_child.threads.size(); ++slot)
+      new_syscalls[process_index][slot]=runtime_child.si[slot];
+  }
 
   // Grant readiness without consuming a peer's data or publishing its return.
   {
@@ -652,6 +752,10 @@ static cpu_set_t tracee_startup_affinity[NP];
 /* Floor of the tracer's own [stack] mapping, parsed once before any fork.
  * start_tracee's child scrubs the exec-retained stack region above it. */
 static uintptr_t tracer_stack_floor = 0;
+/* Pre-resolved path to tools/libdetsim_smallstack.so when ThreadStackKB > 0. */
+static std::string g_smallstack_so_path;
+static std::string g_smallstack_kb_env;
+static std::string g_smallstack_preload_env;
 
 /* The startup prelude runs real loader code on the host, and that code reads
  * the two remaining host interfaces that ptrace cannot see: CPUID (whose
@@ -999,6 +1103,11 @@ static void start_tracee(int id)
     (void)write(STDERR_FILENO, message, sizeof(message) - 1);
     _exit(125);
   }
+  if (!g_smallstack_preload_env.empty() &&
+      is_dynamically_linked(ptmc_state.tracee[id].executable)) {
+    setenv("DETSIM_THREAD_STACK_KB", g_smallstack_kb_env.c_str(), 1);
+    setenv("LD_PRELOAD", g_smallstack_preload_env.c_str(), 1);
+  }
   signal(SIGINT, SIG_IGN);
   ptrace_right(PTRACE_TRACEME, 0, NULL, NULL);
   // detsim::ui::ui_printf("Will start executable %s\n",
@@ -1036,6 +1145,39 @@ int state_initialization()
   if (sigprocmask(SIG_BLOCK,&blocked,&previous_mask))
     throw std::runtime_error("Cannot protect tracee startup from SIGTERM");
   try {
+    g_smallstack_so_path.clear();
+    g_smallstack_kb_env.clear();
+    g_smallstack_preload_env.clear();
+    const int stack_kb = detsim::search::search_config().thread_stack_kb;
+    if (stack_kb > 0) {
+      namespace fs = std::filesystem;
+      std::string candidate;
+      if (const char *env_so = getenv("DETSIM_SMALLSTACK_SO"); env_so && *env_so) {
+        candidate = env_so;
+      } else {
+        char exe_buf[PATH_MAX];
+        ssize_t exe_len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+        if (exe_len > 0) {
+          exe_buf[exe_len] = '\0';
+          fs::path p = fs::path(exe_buf).parent_path() / "tools" / "libdetsim_smallstack.so";
+          if (fs::exists(p)) candidate = p.string();
+        }
+        if (candidate.empty()) {
+          fs::path p = fs::current_path() / "tools" / "libdetsim_smallstack.so";
+          if (fs::exists(p)) candidate = p.string();
+        }
+      }
+      if (!candidate.empty() && fs::exists(candidate)) {
+        g_smallstack_so_path = candidate;
+        g_smallstack_kb_env = std::to_string(stack_kb);
+        const char *existing = getenv("LD_PRELOAD");
+        g_smallstack_preload_env =
+            (existing && *existing) ? (candidate + ":" + existing) : candidate;
+        LOG_INFO("ThreadStackKB=%d: enabling %s", stack_kb, candidate.c_str());
+      } else {
+        LOG_WARN("ThreadStackKB=%d requested, but libdetsim_smallstack.so not found", stack_kb);
+      }
+    }
     /* Anchor the child's pre-exec stack scrub: parse the tracer's own main
      * stack mapping once, in the parent, so the fork child never needs file
      * I/O. */

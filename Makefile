@@ -14,7 +14,7 @@
 .DEFAULT_GOAL := all
 .DELETE_ON_ERROR:
 
-.PHONY: all release debug tracer benchmark tools help wc format clear clean \
+.PHONY: all release debug tracer benchmark tools smallstack help wc format clear clean \
         pgo-generate pgo-use pgo-clean ss_bench sys_bench xxh_bench probe_enc FORCE
 
 # --- toolchain ---------------------------------------------------------------
@@ -162,6 +162,11 @@ tools/sstate_query: $(BUILD_DIR)/tools/storage/sstate_query.o \
 tools/verify_sstate: $(BUILD_DIR)/tools/storage/verify_sstate.o \
                      $(TRACER_OBJS_NO_MAIN) $(BUILD_DIR)/nr2call.o
 	$(LD) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+smallstack: tools/libdetsim_smallstack.so
+
+tools/libdetsim_smallstack.so: tools/libdetsim_smallstack.c
+	$(CC) -shared -fPIC -O2 -pthread $< -o $@
 
 -include $(OBJS:.o=.d) $(BUILD_DIR)/nr2call.d \
          $(wildcard $(BUILD_DIR)/perf/*/*.d $(BUILD_DIR)/tools/storage/*.d)

@@ -851,4 +851,50 @@ bool is_global_or_nondet_syscall(int tracee_idx, const syscall_info& info)
     }
 }
 
+bool is_intra_process_syscall(int tracee_idx, const syscall_info& info)
+{
+    const int nr = info.nr;
+    if (nr < 0 || nr >= 450)
+        return false;
+    if (choose_many[nr] > 0)
+        return false;
+
+    if (!is_global_or_nondet_syscall(tracee_idx, info))
+        return true;
+
+    const auto& scfg = detsim::search::search_config();
+    auto is_intra_ipc_fd = [&](int fd) -> bool {
+        if (tracee_idx < 0 || tracee_idx >= NP)
+            return false;
+        const auto& fm = ptmc_state.fd_managers[tracee_idx];
+        if (!fm || !fm->is_allocated(fd))
+            return false;
+        const FdType kind = fm->get_fd_type(fd);
+        return kind == FdType::PIPE || kind == FdType::EVENTFD;
+    };
+
+    switch (nr) {
+        case SYS_futex:
+        case SYS_clone:
+        case SYS_clone3:
+        case SYS_pipe:
+        case SYS_pipe2:
+        case SYS_eventfd:
+        case SYS_eventfd2:
+            return true;
+
+        case SYS_read:
+            return is_intra_ipc_fd(static_cast<int>(info.args[0]));
+
+        case SYS_write:
+        case SYS_writev:
+            if (scfg.crash.enabled)
+                return false;
+            return is_intra_ipc_fd(static_cast<int>(info.args[0]));
+
+        default:
+            return false;
+    }
+}
+
 } // namespace syscall_dispatch

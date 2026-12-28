@@ -6,6 +6,7 @@
 #include "thread_manager.h"
 #include "thread_pool.h"
 #include "pending_syscall.h"
+#include "pending_io.h"
 #include "signal_handler.h"
 #include "syscall/dispatcher.h"
 #include "guest.h"
@@ -58,10 +59,39 @@ bool ExecutionEngine::handle_signal(pid_t pid, int wstatus)
     return true;
 }
 
-int ExecutionEngine::do_single_syscall(pid_t pid, syscall_info& info, bool* out_was_local)
+int ExecutionEngine::do_single_syscall(pid_t pid, syscall_info& info,
+                                       bool* out_was_local,
+                                       bool* out_was_intra)
 {
     if (out_was_local) *out_was_local = false;
-    if (complete_pending_syscall(ptmc_state.cursor, pid, info)) return CKPT_YES;
+    if (out_was_intra) *out_was_intra = false;
+    // Check pending syscall metadata before completing it so we can classify
+    // intra-process futex/pipe/eventfd completions accurately.
+    bool pending_intra = false;
+    if (out_was_intra && ptmc_state.cursor >= 0 && ptmc_state.cursor < NP) {
+        const auto& child = ptmc_state.running_state.child[ptmc_state.cursor];
+        for (const auto& thr : child.threads) {
+            if (thr.physical_tid == pid && thr.pending_syscall &&
+                thr.pending_syscall->phase != PendingPhase::Waiting) {
+                const auto& p = *thr.pending_syscall;
+                if (p.reason == PendingReason::Futex) {
+                    pending_intra = true;
+                } else if (p.reason == PendingReason::Io) {
+                    const auto& fm = ptmc_state.fd_managers[ptmc_state.cursor];
+                    const int fd = static_cast<int>(p.args[0]);
+                    if (fm && fm->is_allocated(fd)) {
+                        const FdType kind = fm->get_fd_type(fd);
+                        pending_intra = (kind == FdType::PIPE || kind == FdType::EVENTFD);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if (complete_pending_syscall(ptmc_state.cursor, pid, info)) {
+        if (out_was_intra) *out_was_intra = pending_intra;
+        return CKPT_YES;
+    }
     int wstatus = 0;
     struct ptrace_syscall_info psi;
 
@@ -112,6 +142,8 @@ int ExecutionEngine::do_single_syscall(pid_t pid, syscall_info& info, bool* out_
     // Classify before exit() mutates fd tables (or closes a descriptor).
     const bool syscall_is_global =
         syscall_dispatch::is_global_or_nondet_syscall(ptmc_state.cursor, info);
+    const bool syscall_is_intra =
+        syscall_dispatch::is_intra_process_syscall(ptmc_state.cursor, info);
 
     // Execute syscall
     {
@@ -146,6 +178,11 @@ int ExecutionEngine::do_single_syscall(pid_t pid, syscall_info& info, bool* out_
     const int ckpt = syscall_dispatch::exit(pid, info);
     if (out_was_local) {
         *out_was_local = !syscall_is_global &&
+                         ptmc_state.n_choose <= 1 &&
+                         (ckpt == CKPT_YES || ckpt == CKPT_NO);
+    }
+    if (out_was_intra) {
+        *out_was_intra = syscall_is_intra &&
                          ptmc_state.n_choose <= 1 &&
                          (ckpt == CKPT_YES || ckpt == CKPT_NO);
     }
@@ -254,6 +291,107 @@ ExecResult ExecutionEngine::execute_step(const sys_state& state, syscall_info& i
         ptmc_state.running_state.child[tracee_idx].current_thread_idx = thread_idx;
 
         const auto& scfg = detsim::search::search_config();
+        if (scfg.mt_canonical) {
+            auto pick_canonical_thread = [](const tracee_state& child) -> int {
+                int fallback = -1;
+                for (size_t i = 0; i < child.threads.size(); ++i) {
+                    const auto& thr = child.threads[i];
+                    if (!thr.alive || thr.physical_tid <= 0)
+                        continue;
+                    if (thr.pending_syscall &&
+                        thr.pending_syscall->phase == PendingPhase::Waiting)
+                        continue;
+                    if (thr.pending_syscall &&
+                        (thr.pending_syscall->phase == PendingPhase::Ready ||
+                         thr.pending_syscall->phase == PendingPhase::Retry))
+                        return static_cast<int>(i);
+                    if (fallback < 0)
+                        fallback = static_cast<int>(i);
+                }
+                return fallback;
+            };
+
+            const int limit = std::max(1, scfg.mt_inner_step_limit);
+            bool all_local = true;
+            int result = CKPT_YES;
+            int cur_idx = thread_idx;
+            pid_t cur_pid = pid;
+
+            for (int step = 0; step < limit; ++step) {
+                if (step > 0) {
+                    ptmc_state.n_choose = 0;
+                    cur_idx = pick_canonical_thread(ptmc_state.running_state.child[tracee_idx]);
+                    if (cur_idx < 0) {
+                        result = CKPT_YES;
+                        break;
+                    }
+                    cur_pid = ptmc_state.running_state.child[tracee_idx].threads[cur_idx].physical_tid;
+                    if (cur_pid <= 0) {
+                        result = CKPT_YES;
+                        break;
+                    }
+                }
+                ptmc_state.current_thread_idx[tracee_idx] = cur_idx;
+                ptmc_state.running_state.child[tracee_idx].current_thread_idx = cur_idx;
+
+                bool was_local = false;
+                bool was_intra = false;
+                result = do_single_syscall(cur_pid, info, &was_local, &was_intra);
+                all_local = all_local && was_local;
+                if (cur_idx >= 0 && cur_idx < MAX_THREADS_PER_PROCESS)
+                    ptmc_state.running_state.child[tracee_idx].si[cur_idx] = info;
+
+                refresh_futex_pending(tracee_idx);
+                {
+                    auto& cur_child = ptmc_state.running_state.child[tracee_idx];
+                    const auto& fm = ptmc_state.fd_managers[tracee_idx];
+                    if (fm) {
+                        for (auto& thr : cur_child.threads) {
+                            if (!thr.alive || !thr.pending_syscall) continue;
+                            auto& p = *thr.pending_syscall;
+                            if (p.reason != PendingReason::Io || p.phase == PendingPhase::Ready) continue;
+                            const int pfd = static_cast<int>(p.args[0]);
+                            if (!fm->is_allocated(pfd)) continue;
+                            const FdType kind = fm->get_fd_type(pfd);
+                            if (kind != FdType::PIPE && kind != FdType::EVENTFD) continue;
+                            syscall_info call{};
+                            call.nr = p.nr;
+                            std::copy(std::begin(p.args), std::end(p.args), call.args);
+                            p.phase = io_retry_ready(tracee_idx, call) ? PendingPhase::Retry : PendingPhase::Waiting;
+                        }
+                    }
+                }
+                sync_pending_blocked(tracee_idx);
+                tm->sync_from_tracee_state(ptmc_state.running_state.child[tracee_idx]);
+
+                if (result == CKPT_STOP)
+                    return ExecResult(ExecStatus::CRASH, CKPT_STOP, "Process crashed", false);
+                if (result == CKPT_DISCARD) {
+                    if (step == 0)
+                        return ExecResult(ExecStatus::DISCARD, CKPT_DISCARD, "Thread blocked", false);
+                    result = CKPT_YES;
+                    break;
+                }
+                if (result == CKPT_EXIT) {
+                    if (tm->all_threads_exited()) {
+                        ptmc_state.status[tracee_idx] = dstatus_exit(0);
+                        return ExecResult(ExecStatus::EXIT, CKPT_EXIT, "All threads exited", false);
+                    }
+                    // Individual thread exited while siblings remain; continue macro-step.
+                    result = CKPT_YES;
+                    continue;
+                }
+                if (!was_intra || ptmc_state.n_choose > 1)
+                    break;
+                if (step + 1 >= limit)
+                    break;
+                if (pick_canonical_thread(ptmc_state.running_state.child[tracee_idx]) < 0)
+                    break;
+            }
+
+            return ExecResult(ExecStatus::SUCCESS, CKPT_YES, "Canonical step completed", all_local);
+        }
+
         const int limit = scfg.macro_step ? scfg.macro_step_limit : 1;
         bool all_local = true;
         int result = CKPT_YES;

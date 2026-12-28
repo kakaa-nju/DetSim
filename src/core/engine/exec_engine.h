@@ -81,7 +81,9 @@ public:
 
 private:
     // Internal: execute single syscall without thread switching
-    int do_single_syscall(pid_t pid, syscall_info& info, bool* out_was_local = nullptr);
+    int do_single_syscall(pid_t pid, syscall_info& info,
+                          bool* out_was_local = nullptr,
+                          bool* out_was_intra = nullptr);
 
     // Internal: handle signals during syscall execution
     bool handle_signal(pid_t pid, int wstatus);
