@@ -190,7 +190,7 @@ int worker_loop(int fd, wire::Limits limits, int blob_fd) {
             // Expanded tasks restore before every actual action in state_transition.
             // Avoid restoring twice before their first action; no-action tasks still
             // validate and install their source before reporting completion.
-            if (classify_enumeration(source, enabled_actor_actions(source), task.ticket.may_expand) !=
+            if (classify_enumeration(source, enumerated_actor_actions(source), task.ticket.may_expand) !=
                 EnumerationKind::Expanded)
                 source.recover_running_state();
             const auto summary = enumerate_state(source, task.ticket.may_expand,
@@ -204,7 +204,7 @@ int worker_loop(int fd, wire::Limits limits, int blob_fd) {
                                        : snapshot::export_bundle(edge.target);
                     channel.send(std::move(edge));
                 });
-            channel.send(wire::Done{lease, source_key, completion_kind(summary.kind), summary.emitted});
+            channel.send(wire::Done{lease, source_key, completion_kind(summary.kind), summary.emitted, summary.ample_pruned});
             lease = source_key = 0;
         }
     } catch (const std::exception& error) {

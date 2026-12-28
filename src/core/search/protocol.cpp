@@ -181,6 +181,7 @@ void encode(Writer& out, const Message& message) {
             out.scalar(uint8_t(value.property_violation)); out.scalar(uint8_t(value.result_code)); out.bundle(value.bundle);
         } else if constexpr (std::is_same_v<T, Done>) {
             out.scalar(value.lease_id); out.scalar(value.source); out.scalar(uint8_t(value.kind)); out.scalar(value.emitted);
+            out.scalar(uint8_t(value.ample_pruned));
         } else if constexpr (std::is_same_v<T, Error>) {
             out.scalar(value.lease_id); out.scalar(value.source); out.text(value.reason);
         }
@@ -247,12 +248,16 @@ Message decode(Reader& in, Type type) {
             if (process > INT32_MAX || thread > INT32_MAX) fail("Invalid worker protocol actor");
             edge.actor.process = int(process); edge.actor.thread = int(thread);
             const auto action = in.scalar<uint8_t>();
-            if (action > uint8_t(TransitionAction::Timeout)) fail("Invalid worker protocol action");
+            if (action > uint8_t(TransitionAction::CrashPowerLoss)) fail("Invalid worker protocol action");
             edge.actor.action = TransitionAction(action);
             const auto choice = in.scalar<uint32_t>();
-            if (choice > INT32_MAX && choice != uint32_t(-1) && choice != uint32_t(-2))
+            if (choice > INT32_MAX &&
+                choice != uint32_t(DETSIM_CHOICE_TIMEOUT) &&
+                choice != uint32_t(DETSIM_CHOICE_CRASH_CLEAN) &&
+                choice != uint32_t(DETSIM_CHOICE_CRASH_POWERLOSS) &&
+                choice != uint32_t(-1))
                 fail("Invalid worker protocol choice");
-            edge.choice = choice == uint32_t(-1) ? -1 : choice == uint32_t(-2) ? -2 : int(choice);
+            edge.choice = static_cast<int32_t>(choice);
             edge.choice_count = in.scalar<uint32_t>();
             if (edge.choice_count > INT32_MAX) fail("Invalid worker protocol choice count");
             edge.property_violation = in.boolean();
@@ -264,7 +269,8 @@ Message decode(Reader& in, Type type) {
             Done done; done.lease_id = in.scalar<uint64_t>(); done.source = in.scalar<uint64_t>();
             const auto kind = in.scalar<uint8_t>();
             if (kind > uint8_t(DoneKind::Violation)) fail("Invalid worker protocol completion kind");
-            done.kind = DoneKind(kind); done.emitted = in.scalar<uint64_t>(); return done;
+            done.kind = DoneKind(kind); done.emitted = in.scalar<uint64_t>();
+            done.ample_pruned = in.boolean(); return done;
         }
         case Type::Error: { auto lease = in.scalar<uint64_t>(), source = in.scalar<uint64_t>(); return Error{lease, source, in.text()}; }
         case Type::Shutdown: return Shutdown{};

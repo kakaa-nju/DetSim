@@ -194,7 +194,9 @@ template <class Archive>
 void FileSystemState::serialize(Archive &ar)
 {
   /* Note: fd_manager_ is shared and not serialized per instance */
-  ar(filesystem, open_files, cwd, mappings, pipes_, pipe_fds_, eventfds_, creation_mask_, virtual_file_mappings, virtual_file_mapping_sources, next_inode_);
+  ar(filesystem, open_files, cwd, mappings, pipes_, pipe_fds_, eventfds_, creation_mask_, virtual_file_mappings, virtual_file_mapping_sources, next_inode_, track_durability);
+  if (track_durability)
+    ar(durable_filesystem);
   uint64_t previous_end = 0;
   bool first = true;
   for (const auto& [start, end] : virtual_file_mappings) {
@@ -1599,6 +1601,116 @@ template void FileSystemState::serialize<cereal::BinaryInputArchive>(
     cereal::BinaryInputArchive &);
 template void FileSystemState::serialize<cereal::BinaryOutputArchive>(
     cereal::BinaryOutputArchive &);
+
+int FileSystemState::do_fsync(int fd)
+{
+  if (!track_durability)
+    return 0;
+
+  auto open_it = open_files.find(fd);
+  if (open_it == open_files.end())
+    return -EBADF;
+
+  const std::string& path = open_it->second.path;
+  auto node_it = filesystem.find(path);
+  if (node_it == filesystem.end())
+    return -ENOENT;
+
+  auto ensure_ancestors_durable = [&](const std::string& p) {
+    std::string cur = p;
+    while (cur != "/" && !cur.empty())
+    {
+      const size_t slash = cur.find_last_of('/');
+      if (slash == std::string::npos || slash == 0)
+        cur = "/";
+      else
+        cur = cur.substr(0, slash);
+      if (!durable_filesystem.count(cur))
+      {
+        auto it = filesystem.find(cur);
+        if (it != filesystem.end())
+          durable_filesystem[cur] = it->second;
+      }
+    }
+  };
+
+  auto parent_dir = [](const std::string& p) -> std::string {
+    if (p == "/" || p.empty())
+      return "";
+    const size_t slash = p.find_last_of('/');
+    if (slash == std::string::npos)
+      return "";
+    if (slash == 0)
+      return "/";
+    return p.substr(0, slash);
+  };
+
+  ensure_ancestors_durable(path);
+
+  if (S_ISDIR(node_it->second.metadata.st_mode))
+  {
+    durable_filesystem[path] = node_it->second;
+
+    // Remove durable direct children that no longer exist in filesystem.
+    std::vector<std::string> to_remove;
+    for (const auto& [entry_path, entry_node] : durable_filesystem)
+    {
+      (void)entry_node;
+      if (entry_path != path && parent_dir(entry_path) == path &&
+          !filesystem.count(entry_path))
+      {
+        to_remove.push_back(entry_path);
+      }
+    }
+    for (const auto& rm_path : to_remove)
+    {
+      durable_filesystem.erase(rm_path);
+      const std::string prefix = (rm_path == "/") ? "/" : (rm_path + "/");
+      for (auto it = durable_filesystem.begin(); it != durable_filesystem.end(); )
+      {
+        if (it->first.rfind(prefix, 0) == 0 && !filesystem.count(it->first))
+          it = durable_filesystem.erase(it);
+        else
+          ++it;
+      }
+    }
+
+    // Add newly created direct children missing from durable_filesystem,
+    // without overwriting existing durable file bytes (only file fsync
+    // flushes file data).
+    for (const auto& [entry_path, entry_node] : filesystem)
+    {
+      if (entry_path != path && parent_dir(entry_path) == path &&
+          !durable_filesystem.count(entry_path))
+      {
+        durable_filesystem[entry_path] = entry_node;
+      }
+    }
+  }
+  else
+  {
+    // File or symlink: flush its complete VFSNode content and metadata.
+    durable_filesystem[path] = node_it->second;
+  }
+
+  return 0;
+}
+
+void FileSystemState::apply_crash(bool power_loss, const std::string& initial_cwd)
+{
+  open_files.clear();
+  pipes_.clear();
+  pipe_fds_.clear();
+  eventfds_.clear();
+  virtual_file_mappings.clear();
+  virtual_file_mapping_sources.clear();
+  cwd = initial_cwd;
+  fd_manager_.reset();
+  if (power_loss && track_durability)
+  {
+    filesystem = durable_filesystem;
+  }
+}
 
 int FileSystemState::do_pipe(int pipefd[2], int flags)
 {

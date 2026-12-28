@@ -227,6 +227,8 @@ sys_state::sys_state(const struct syscall_info info[][MAX_THREADS_PER_PROCESS],
   error_bound = ptmc_state.error_bound;
   const auto& context = restored_source ? *restored_source : ptmc_state.running_state;
   property_failed = context.property_failed;
+  faults_used = context.faults_used;
+  crashes_used = context.crashes_used;
   user_state = context.user_state;
   model_identity = context.model_identity;
   // The product snapshot is one stopped cut: check every node before the
@@ -1584,6 +1586,20 @@ void tracee_state::recover_stopped(int index, hash_type ts_hash) const
   restore_thread_registers(main_pid);
 }
 
+void tracee_state::recover_single_node(int index, hash_type ts_hash) const
+{
+  (void)discard_zero_guards();
+  tracee_state resolved = *this;
+  prepare_thread_pool(index, ptmc_state.running_state.child[index]);
+  resolved.bind_threads_for_restore(index, ts_hash);
+  ptmc_state.tracee_image_dirty[index] = true;
+  restore_thread_signal_masks(index, resolved);
+  normalize_thread_pool_for_restore(index);
+  resolved.recover_stopped(index, ts_hash);
+  detsim::threadbarrier::commit(index);
+  detsim::resident::invalidate(ptmc_state.pids[index]);
+}
+
 void tracee_state::restore_resources(int index) const
 {
   for (int t = 0; t < MAX_THREADS_PER_PROCESS; ++t) {
@@ -1834,6 +1850,9 @@ hash_type tracee_state::capture_stopped(pid_t pid, hash_type comparison_hash)
         normalized_metadata.size());
     const auto hash = save_paged_snapshot(pid, regions, metadata, maps_text, regs,
                               comparison_hash, normalized_span);
+    LOG_DEBUG("StateStore saved hash %016lx, backend=pages, regions=%zu, tstate=%zu, "
+              "maps=%zu",
+              hash, regions.size(), tstate_data.size(), maps_text.size());
     remember_thread_bindings(pid, hash, *this);
     detsim::resident::publish(pid, hash, brk);
     return hash;

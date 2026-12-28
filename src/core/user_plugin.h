@@ -66,10 +66,12 @@ extern int (*g_check_fn)(void);
 extern int (*g_state_size_fn)(int);
 extern void (*g_state_save_fn)(int, void *);
 extern void (*g_state_load_fn)(int, const void *, int);
+extern uint64_t (*g_abstract_state_fn)(void);
 
 /* Load the plugins named by the configuration. Replaces any previous state. */
 void configure(const char *check_source, const char *state_source,
-               const char *choose_source, const char *configuration_directory);
+               const char *choose_source, const char *configuration_directory,
+               const char *abstract_source = nullptr);
 
 /* Drop every loaded plugin and resolved hook. */
 void reset();
@@ -88,10 +90,15 @@ std::string describe();
  * translation unit: the capture path asks once per node and the restore path
  * once more per node, so the call itself was measurable at 200+ states/s. */
 inline bool has_check_inline() { return g_check_fn != nullptr; }
+inline bool has_abstract_state_inline() { return g_abstract_state_fn != nullptr; }
 inline bool user_state_enabled_inline()
 {
   return g_state_size_fn != nullptr && g_state_save_fn != nullptr;
 }
+
+/* Compute abstract state hash using abstract_state() plugin hook if exported,
+ * otherwise a deterministic structural fallback hash over sys_state. */
+uint64_t compute_abstract_state(const sys_state &state);
 
 /* True when the UserState plugin supplies capture hooks. */
 bool user_state_enabled();

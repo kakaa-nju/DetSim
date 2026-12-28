@@ -224,7 +224,7 @@ Bundle publish_reference(hash_type key, SharedObjectPool& pool, Proven proven, C
         // Decode metadata again: actors depend on this system's status/property.
         state.child[node] = proven(root, state.model_identity) ? tracee_state(root) : validate_root(root, publish);
     }
-    const auto actors = enabled_actor_actions(state);
+    const auto actors = enumerated_actor_actions(state);
     const auto record = encode_ready(bundle, actors);
     (void)decode_ready(key, record, state.model_identity);
     pool.publish_ready(key, record);

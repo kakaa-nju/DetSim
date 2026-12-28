@@ -1,0 +1,13 @@
+{
+  "Loglevel": 0,
+  "Nodes": 1,
+  "Tracee": [["./test"]],
+  "Addr": ["192.168.0.1"],
+  "WorkingDir": "/",
+  "FSMap": [],
+  "ChoosePoint": [{"syscall": "read", "choose": 2}],
+  "ChooseFunc": "./choose.so",
+  "FaultBudget": 1,
+  "Assertions": ["faults_seen <= 1"],
+  "RuntimeProfile": {"fixed_layout": true, "startup_syscall": 11}
+}

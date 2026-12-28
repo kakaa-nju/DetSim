@@ -5,7 +5,7 @@
 #include <functional>
 #include <chrono>
 #include <stdexcept>
-enum class TransitionAction { Normal, Timeout };
+enum class TransitionAction { Normal, Timeout, CrashClean, CrashPowerLoss };
 // Search frames retain scalar actions, never copies of archived resource graphs.
 struct ActorAction {
     int process;
@@ -33,11 +33,15 @@ struct TransitionResult {
     std::chrono::microseconds save_time;
     enum TransitionResultCode code;
     bool property_violation = false;
+    bool last_step_was_local = false;
 };
 // Pure admission against an already loaded saved source. Expected ineligible
 // timeouts throw ActionRejected; malformed saved state remains a hard error.
 timeval timeout_action_clock(const sys_state& source, int process, int thread);
 std::vector<ActorAction> enabled_actor_actions(const sys_state& source);
+// Single source of truth for search actor enumeration (applies symmetry
+// reduction when Search.symmetry is enabled).
+std::vector<ActorAction> enumerated_actor_actions(const sys_state& source);
 
 int state_initialization();
 TransitionResult state_transition(const sys_state &source_state, int process_index, int thread_index = -1,

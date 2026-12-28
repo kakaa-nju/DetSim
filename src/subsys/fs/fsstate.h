@@ -140,6 +140,11 @@ class FileSystemState
   // The entire virtual file system, mapping absolute paths to VFSNodes.
   std::map<std::string, VFSNode> filesystem;
 
+  // Durable snapshot of filesystem for power-loss crash recovery.
+  // Populated only when CrashRestart power_loss durability tracking is enabled.
+  bool track_durability = false;
+  std::map<std::string, VFSNode> durable_filesystem;
+
   // The table of open files for the process, mapping a file descriptor (int)
   // to its description.
   std::map<int, OpenFileDescription> open_files;
@@ -225,6 +230,8 @@ class FileSystemState
   long do_readlink(const std::string& path, std::string& target);
   void capture_executable(const std::string& path);
   int do_fstat(int fd, struct stat *statbuf);
+  int do_fsync(int fd);
+  void apply_crash(bool power_loss, const std::string& initial_cwd);
   long do_getdents64(int fd, void* buffer, unsigned int count, pid_t pid);
 
   // Initialize VFS from host mappings (may load files into memory)

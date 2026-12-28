@@ -6,8 +6,8 @@ CFLAGS = -gdwarf-4 -g -D_FORTIFY_SOURCE=0 -static
 # Plugins are shared objects loaded into the tracer: no -static, and NP must
 # match the tracer build because the plugin sizes its per-node arrays from it.
 PLUGIN_CXXFLAGS = -std=gnu++20 -O2 -gdwarf-4 -g -shared -fPIC -DNP=$(NP) \
-                  -I . -I ../../src -I ../../src/core -I ../../src/utils \
-                  -I ../../src/subsys -D_FORTIFY_SOURCE=0
+                  -I . -I ./raft/include -I ../../src -I ../../src/core -I ../../src/utils \
+                  -I ../../src/subsys -I ../../src/subsys/net -D_FORTIFY_SOURCE=0
 
 .PHONY: all clean raft raft_dynamic plugins
 

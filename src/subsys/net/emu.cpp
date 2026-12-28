@@ -7,6 +7,8 @@
 #include <sys/syscall.h>
 
 int choose_many[450] = {};
+std::vector<std::string> choose_caller_names[450];
+std::vector<std::pair<uintptr_t, uintptr_t>> choose_caller_ranges[450];
 choose_func choose_syswhat[450] = {};
 
 /* Syscalls whose outcome detsim can materialize today.

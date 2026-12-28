@@ -78,6 +78,12 @@ struct PTMC_STATE
   std::unordered_set<std::string> assertions;
   std::string model_identity; // Configured execution/inspection model.
 
+  // Initial boot snapshot captured at the end of state_initialization(),
+  // used to restart a single node on CrashClean / CrashPowerLoss transitions.
+  hash_type initial_ts_hash[NP] = {};
+  tracee_state initial_boot_child[NP];
+  std::string initial_cwd[NP];
+
   /* Model-budget counter: how many "approximate" actions (postponed datagrams,
    * enumerated time choices) this run may still take. It is a diagnostic
    * statistic and never a stop condition; see reset_model_budget(). */

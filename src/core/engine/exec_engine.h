@@ -32,9 +32,11 @@ struct ExecResult {
     ExecStatus status;
     int checkpoint_decision;  // CKPT_YES, CKPT_NO, etc.
     const char* message;
+    bool all_local;
 
-    ExecResult(ExecStatus s = ExecStatus::SUCCESS, int ckpt = 0, const char* msg = "")
-        : status(s), checkpoint_decision(ckpt), message(msg) {}
+    ExecResult(ExecStatus s = ExecStatus::SUCCESS, int ckpt = 0,
+               const char* msg = "", bool local = false)
+        : status(s), checkpoint_decision(ckpt), message(msg), all_local(local) {}
 };
 
 /* ======================================================================
@@ -79,7 +81,9 @@ public:
 
 private:
     // Internal: execute single syscall without thread switching
-    int do_single_syscall(pid_t pid, syscall_info& info);
+    int do_single_syscall(pid_t pid, syscall_info& info,
+                          bool* out_was_local = nullptr,
+                          bool* out_was_intra = nullptr);
 
     // Internal: handle signals during syscall execution
     bool handle_signal(pid_t pid, int wstatus);

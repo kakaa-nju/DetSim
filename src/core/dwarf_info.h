@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 /* ======================================================================
@@ -155,6 +156,16 @@ bool dwarf_lookup_local(const char *varname, uintptr_t *out_addr,
 /* Resolve PC to function name and source location */
 bool dwarf_resolve_pc(uintptr_t pc, std::string &func_name,
                       std::string &file_name, int &line_num);
+
+/* Find relocated [start, end) address range for a main-image ELF symbol. */
+bool dwarf_find_symbol_range(const std::string &name, uintptr_t &start,
+                             uintptr_t &end);
+
+/* Check whether the stopped thread's PC or any caller frame up to max_frames
+ * lies within one of the given [start, end) address ranges. */
+bool dwarf_caller_matches(
+    pid_t pid, const std::vector<std::pair<uintptr_t, uintptr_t>> &ranges,
+    int max_frames = 8);
 
 /* ======================================================================
  * Expression Evaluation

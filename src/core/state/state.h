@@ -17,8 +17,12 @@
 #include <optional>
 #include "futexstate.h"
 
-/* Explicit manual timeout transition; ordinary transitions retain -1/choices. */
-enum { DETSIM_CHOICE_TIMEOUT = -2 };
+/* Explicit manual timeout/crash transitions; ordinary transitions retain -1/choices. */
+enum {
+  DETSIM_CHOICE_TIMEOUT = -2,
+  DETSIM_CHOICE_CRASH_CLEAN = -3,
+  DETSIM_CHOICE_CRASH_POWERLOSS = -4
+};
 
 /* The model budget counts approximation actions. Spending beyond the initial
  * budget saturates at zero: it is reported, never enforced, and never causes a
@@ -281,6 +285,9 @@ typedef struct tracee_state
   /* Recover memory and registers */
   void recover_mem_reg_snapshot(std::vector<maps_item> &maps, hash_type ts_hash, int pid) const;
 
+  /* Restore only node `index`'s process image from `hash` without touching other nodes. */
+  void recover_single_node(int index, hash_type hash) const;
+
   /* ---------------------------------------------------------
    * Thread Recovery Helpers
    * --------------------------------------------------------- */
@@ -343,6 +350,10 @@ typedef struct sys_state
   int status[NP];           // Per-process status (running/exited/etc)
   int error_bound = kInitialModelBudget;  // Runtime statistic; not identity.
   bool property_failed = false; // Absorbing property-monitor failure state.
+  uint32_t faults_used = 0;     // Number of fault branches taken along this path.
+  uint32_t crashes_used = 0;    // Number of crash events injected along this path.
+  uint64_t abstract_hash = 0;   // Reserved for Milestone 3 abstraction hashing.
+  bool has_abstract_hash = false;
   /* Opaque per-tracee shadow state supplied by the user's UserState plugin.
    * Captured and restored with the checkpoint; part of state identity. */
   std::array<std::vector<uint8_t>, NP> user_state{};

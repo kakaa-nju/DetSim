@@ -9,6 +9,7 @@
 #include <string_view>
 #include "user_plugin.h"
 #include "search/compatibility.h"
+#include "search/search_config.h"
 #include "common.h"
 #include "dwarf_info.h"
 #include "runtime_profile.h"
@@ -34,6 +35,8 @@
 #include "../engine/signal_handler.h"
 #include "../syscall/dispatcher.h"
 #include <fcntl.h>
+#include <filesystem>
+#include <limits.h>
 #include <readline/readline.h>
 #include <stddef.h>
 #include <string.h>
@@ -71,11 +74,37 @@ static const char *choice_syscall_name(int nr)
   return nr >= 0 && nr < 450 && syscalls[nr] ? syscalls[nr] : "unknown";
 }
 
+static pid_t current_actor_physical_tid()
+{
+  const int proc = ptmc_state.cursor;
+  if (proc < 0 || proc >= NP)
+    return -1;
+  const auto &child = ptmc_state.running_state.child[proc];
+  const int tidx = ptmc_state.current_thread_idx[proc];
+  if (tidx >= 0 && tidx < static_cast<int>(child.threads.size()) &&
+      child.threads[tidx].physical_tid > 0)
+    return child.threads[tidx].physical_tid;
+  return pids[proc];
+}
+
 int analyze_choose(struct syscall_info &info)
 {
   const int nr = info.nr;
   if (nr < 0 || nr >= 450)
     return 0;
+
+  if (!choose_caller_names[nr].empty())
+  {
+    const pid_t tid = current_actor_physical_tid();
+    if (!dwarf_caller_matches(tid, choose_caller_ranges[nr]))
+      return 0;
+  }
+
+  const auto &scfg = detsim::search::search_config();
+  const bool budget_exhausted =
+      scfg.fault_budget >= 0 &&
+      ptmc_state.running_state.faults_used >=
+          static_cast<uint32_t>(scfg.fault_budget);
 
   /* recvfrom owns its candidate enumeration: one branch per queued datagram
    * plus one timeout branch. A ChooseFunc cannot change this count. */
@@ -84,6 +113,8 @@ int analyze_choose(struct syscall_info &info)
     const int choices = emu_recvfrom_get_choices(static_cast<int>(info.args[0]));
     if (choices > kMaxSyscallChoices)
       throw std::runtime_error("recvfrom choice count exceeds the supported limit");
+    if (budget_exhausted && choices > 1)
+      return choices - 1;
     return choices;
   }
 
@@ -97,6 +128,8 @@ int analyze_choose(struct syscall_info &info)
   if (emu_syscall_uses_generic_choice(nr) && !choose_syswhat[nr])
     throw std::runtime_error("Syscall " + std::string(choice_syscall_name(nr)) +
                              " requires a ChooseFunc choose_ handler");
+  if (budget_exhausted && count > 1)
+    return 1;
   return count;
 }
 
@@ -172,8 +205,9 @@ void handle_auto_choice()
   }
 }
 
-int exec_once(const sys_state &s, syscall_info &info)
+int exec_once(const sys_state &s, syscall_info &info, bool *out_all_local = nullptr)
 {
+  if (out_all_local) *out_all_local = false;
   ExecutionEngine* engine = exec::get_engine();
   if (!engine) {
     LOG_ERROR("ExecutionEngine not initialized");
@@ -181,6 +215,7 @@ int exec_once(const sys_state &s, syscall_info &info)
   }
 
   ExecResult result = engine->execute_step(s, info);
+  if (out_all_local) *out_all_local = result.all_local;
 
   switch (result.status) {
     case ExecStatus::EXIT:
@@ -297,26 +332,298 @@ timeval timeout_action_clock(const sys_state& source,int process,int thread) {
   return pending_timeout_clock(child.tv,*pending.deadline);
 }
 
+static bool is_idle_poll_timeout(const tracee_state& child,
+                                 const PendingSyscall& pending,
+                                 int64_t threshold_ms)
+{
+  if (!pending.deadline.has_value())
+    return false;
+  switch (pending.nr) {
+    case SYS_epoll_wait:
+    case SYS_epoll_pwait:
+    case SYS_epoll_pwait2:
+    case SYS_poll:
+    case SYS_pselect6:
+    case SYS_nanosleep:
+    case SYS_clock_nanosleep:
+      break;
+    default:
+      return false;
+  }
+  const timeval target = pending_timeout_clock(child.tv, *pending.deadline);
+  const int64_t delta_us =
+      (static_cast<int64_t>(target.tv_sec) - static_cast<int64_t>(child.tv.tv_sec)) * 1000000LL +
+      (static_cast<int64_t>(target.tv_usec) - static_cast<int64_t>(child.tv.tv_usec));
+  return delta_us <= threshold_ms * 1000LL;
+}
+
 std::vector<ActorAction> enabled_actor_actions(const sys_state& source) {
   const detsim::profile::DetailScope enable_scope(detsim::profile::kEnableActions);
-  std::vector<ActorAction> result;
-  if (source.property_failed) return result;
+  const auto& scfg = detsim::search::search_config();
+  std::vector<ActorAction> normal_actions;
+  struct TimeoutCandidate {
+    ActorAction action;
+    timeval target;
+    bool is_idle;
+  };
+  std::vector<TimeoutCandidate> timeout_actions;
+  if (source.property_failed) return normal_actions;
+
   for (int process=0;process<NP;++process) {
     if (DISDEAD(source.status[process])) continue;
     const auto& child=source.child[process];
     child.validate_io_state();
+    int canonical_ready_slot = -1;
+    int canonical_fallback_slot = -1;
     for (size_t thread=0;thread<child.threads.size();++thread) {
       const auto& actor=child.threads[thread];
       if (!actor.alive) continue;
       if (!actor.pending_syscall || actor.pending_syscall->phase!=PendingPhase::Waiting) {
-        result.push_back({process,static_cast<int>(thread),TransitionAction::Normal});
+        const int slot = static_cast<int>(thread);
+        if (!scfg.mt_canonical) {
+          normal_actions.push_back({process, slot, TransitionAction::Normal});
+        } else if (scfg.mt_expose_threads.count(slot)) {
+          normal_actions.push_back({process, slot, TransitionAction::Normal});
+        } else {
+          if (actor.pending_syscall &&
+              (actor.pending_syscall->phase == PendingPhase::Ready ||
+               actor.pending_syscall->phase == PendingPhase::Retry)) {
+            if (canonical_ready_slot < 0)
+              canonical_ready_slot = slot;
+          } else if (canonical_fallback_slot < 0) {
+            canonical_fallback_slot = slot;
+          }
+        }
       } else if (actor.pending_syscall->deadline) {
-        try { (void)timeout_action_clock(source,process,thread); }
+        timeval target{};
+        try { target = timeout_action_clock(source,process,thread); }
         catch (const ActionRejected&) { continue; }
-        result.push_back({process,static_cast<int>(thread),TransitionAction::Timeout});
+        const bool is_idle = scfg.idle_suppress &&
+            is_idle_poll_timeout(child, *actor.pending_syscall, scfg.idle_poll_threshold_ms);
+        timeout_actions.push_back({{process,static_cast<int>(thread),TransitionAction::Timeout}, target, is_idle});
+      }
+    }
+    if (scfg.mt_canonical) {
+      const int chosen = canonical_ready_slot >= 0 ? canonical_ready_slot : canonical_fallback_slot;
+      if (chosen >= 0)
+        normal_actions.push_back({process, chosen, TransitionAction::Normal});
+    }
+  }
+
+  std::vector<ActorAction> result;
+  result.reserve(normal_actions.size() + timeout_actions.size());
+  if (scfg.idle_suppress) {
+    if (!normal_actions.empty()) {
+      result = std::move(normal_actions);
+      for (const auto& tc : timeout_actions) {
+        if (!tc.is_idle)
+          result.push_back(tc.action);
+      }
+    } else if (!timeout_actions.empty()) {
+      timeval earliest = timeout_actions[0].target;
+      for (size_t i = 1; i < timeout_actions.size(); ++i) {
+        const auto& t = timeout_actions[i].target;
+        if (t.tv_sec < earliest.tv_sec ||
+            (t.tv_sec == earliest.tv_sec && t.tv_usec < earliest.tv_usec)) {
+          earliest = t;
+        }
+      }
+      for (const auto& tc : timeout_actions) {
+        if (tc.target.tv_sec == earliest.tv_sec && tc.target.tv_usec == earliest.tv_usec)
+          result.push_back(tc.action);
+      }
+    }
+  } else {
+    result = std::move(normal_actions);
+    for (const auto& tc : timeout_actions)
+      result.push_back(tc.action);
+  }
+
+  // Append crash-and-restart actions when enabled and within crash/fault budgets.
+  if (scfg.crash.enabled &&
+      source.crashes_used < scfg.crash.max_crashes &&
+      (scfg.fault_budget < 0 ||
+       source.faults_used < static_cast<uint32_t>(scfg.fault_budget))) {
+    auto emit_for_node = [&](int p) {
+      if (p < 0 || p >= NP || DISDEAD(source.status[p]))
+        return;
+      if (scfg.crash.clean)
+        result.push_back({p, 0, TransitionAction::CrashClean});
+      if (scfg.crash.power_loss)
+        result.push_back({p, 0, TransitionAction::CrashPowerLoss});
+    };
+    if (scfg.crash.nodes.empty()) {
+      for (int p = 0; p < NP; ++p)
+        emit_for_node(p);
+    } else {
+      for (int p : scfg.crash.nodes)
+        emit_for_node(p);
+    }
+  }
+  return result;
+}
+
+std::vector<ActorAction> enumerated_actor_actions(const sys_state& source) {
+  auto actions = enabled_actor_actions(source);
+  if (!detsim::search::search_config().symmetry || actions.size() <= 1)
+    return actions;
+  std::vector<int> rep(NP, -1);
+  for (int p = 0; p < NP; ++p) {
+    for (int q = 0; q < p; ++q) {
+      if (source.status[p] == source.status[q] &&
+          source.ts_hash[p] == source.ts_hash[q] &&
+          source.user_state[p] == source.user_state[q]) {
+        rep[p] = q;
+        break;
       }
     }
   }
+  std::vector<ActorAction> filtered;
+  filtered.reserve(actions.size());
+  for (const auto& action : actions) {
+    if (action.process >= 0 && action.process < NP && rep[action.process] >= 0)
+      continue;
+    filtered.push_back(action);
+  }
+  return filtered;
+}
+
+static TransitionResult execute_crash_restart(const sys_state &source_state,
+                                              int node, bool power_loss)
+{
+  if (node < 0 || node >= NP)
+    throw std::runtime_error("Crash restart node index out of range");
+  if (source_state.property_failed)
+    throw std::runtime_error("Cannot crash-restart a terminal property violation");
+  if (ptmc_state.initial_ts_hash[node] == 0)
+    throw std::runtime_error("Missing initial boot snapshot for crash restart");
+
+  TransitionResult result;
+  ptmc_state.cursor = node;
+  ptmc_state.n_choose = 0;
+
+  auto t1 = std::chrono::high_resolution_clock::now();
+  source_state.recover_running_state();
+  auto t2 = std::chrono::high_resolution_clock::now();
+  result.restore_time =
+      std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1);
+
+  // Close every open socket on `node` so connected peers observe TCP EOF.
+  std::vector<int> sock_fds;
+  for (const auto &[fd, sock] : ptmc_state.sock_states[node].sockets()) {
+    (void)sock;
+    sock_fds.push_back(fd);
+  }
+  for (int fd : sock_fds)
+    ptmc_state.sock_states[node].do_close(fd);
+
+  // Compute surviving VFS (durable snapshot on power loss, full VFS on clean crash).
+  FileSystemState surviving_fs = source_state.child[node].fs_state;
+  surviving_fs.apply_crash(power_loss, ptmc_state.initial_cwd[node]);
+  // Re-attach boot-time open descriptors (e.g. stdio fds 0/1/2) matching fresh_fd_mgr.
+  surviving_fs.open_files = ptmc_state.initial_boot_child[node].fs_state.open_files;
+
+  // Restore ONLY `node`'s process image to its boot snapshot.
+  ptmc_state.initial_boot_child[node].recover_single_node(
+      node, ptmc_state.initial_ts_hash[node]);
+
+  // Reinstall fresh FdManager, surviving VFS, clean SockState, and boot metadata.
+  auto fresh_fd_mgr =
+      std::make_shared<FdManager>(ptmc_state.initial_boot_child[node].fd_manager_state);
+  ptmc_state.fd_managers[node] = fresh_fd_mgr;
+  surviving_fs.set_fd_manager(fresh_fd_mgr);
+
+  SockState fresh_sock = ptmc_state.initial_boot_child[node].sock_state;
+  fresh_sock.set_fd_manager(fresh_fd_mgr);
+
+  ptmc_state.fs_states[node] = std::move(surviving_fs);
+  ptmc_state.sock_states[node] = std::move(fresh_sock);
+  ptmc_state.process_states[node] = ptmc_state.initial_boot_child[node].process_state;
+  ptmc_state.current_thread_idx[node] = 0;
+  ptmc_state.status[node] = 0;
+  memset(ptmc_state.thread_blocked[node], 0, sizeof(ptmc_state.thread_blocked[node]));
+  memset(ptmc_state.thread_exited[node], 0, sizeof(ptmc_state.thread_exited[node]));
+
+  tracee_state boot_child = ptmc_state.initial_boot_child[node];
+  boot_child.fs_state = ptmc_state.fs_states[node];
+  boot_child.sock_state = ptmc_state.sock_states[node];
+  boot_child.fd_manager_state = *fresh_fd_mgr;
+  boot_child.current_thread_idx = 0;
+  ptmc_state.running_state.child[node] = boot_child;
+  if (ThreadManager *tm = thread::get_manager(node))
+    tm->sync_from_tracee_state(ptmc_state.running_state.child[node]);
+
+  // Advance virtual clock monotonically by restart_delay_ms.
+  const int64_t delay_ms = detsim::search::search_config().crash.restart_delay_ms;
+  timeval next_tv = source_state.child[node].tv;
+  if (delay_ms > 0) {
+    int64_t total_us = static_cast<int64_t>(next_tv.tv_usec) + delay_ms * 1000LL;
+    next_tv.tv_sec += total_us / 1000000LL;
+    next_tv.tv_usec = static_cast<suseconds_t>(total_us % 1000000LL);
+  }
+  ptmc_state.time[node] = next_tv;
+  ptmc_state.tracee_image_dirty[node] = true;
+
+  // Prepare syscall_info table: peers keep theirs, restarted node resets to boot.
+  syscall_info new_syscalls[NP][MAX_THREADS_PER_PROCESS];
+  for (int i = 0; i < NP; ++i)
+    memcpy(new_syscalls[i], source_state.child[i].si,
+           sizeof(syscall_info) * MAX_THREADS_PER_PROCESS);
+  memcpy(new_syscalls[node], ptmc_state.initial_boot_child[node].si,
+         sizeof(syscall_info) * MAX_THREADS_PER_PROCESS);
+
+  // Propagate EOF readiness to peer nodes waiting on sockets to `node`.
+  refresh_pending_syscalls();
+
+  const int transition_choice =
+      power_loss ? DETSIM_CHOICE_CRASH_POWERLOSS : DETSIM_CHOICE_CRASH_CLEAN;
+  detsim::search::audit::syscall(transition_choice);
+
+  auto t3 = std::chrono::high_resolution_clock::now();
+  {
+    const detsim::profile::DetailScope capture_scope(detsim::profile::kCaptureTotal);
+    result.new_state = sys_state(new_syscalls, &source_state, false);
+  }
+  result.new_state.faults_used = source_state.faults_used + 1;
+  result.new_state.crashes_used = source_state.crashes_used + 1;
+
+  std::vector<std::string> failures;
+  {
+    const detsim::profile::DetailScope assertions_scope(detsim::profile::kCheckAssertions);
+    failures = check_assertions(result.new_state, node);
+  }
+  result.property_violation = !failures.empty();
+  {
+    const detsim::profile::DetailScope user_state_scope(detsim::profile::kUserStateCapture);
+    result.new_state.capture_user_state();
+  }
+  result.new_state.abstract_hash =
+      detsim::user_plugin::compute_abstract_state(result.new_state);
+  result.new_state.has_abstract_hash = true;
+  result.new_state.property_failed = result.property_violation;
+  {
+    detsim::profile::Scope commit_scope(detsim::profile::kCheckpoint);
+    const detsim::profile::DetailScope commit_detail(detsim::profile::kCommitMetadata);
+    result.new_state.commit_metadata();
+  }
+  report_property_failures(result.new_state, failures);
+  auto t4 = std::chrono::high_resolution_clock::now();
+  result.save_time =
+      std::chrono::duration_cast<std::chrono::microseconds>(t4 - t3);
+  result.code = CKPT_YES;
+  result.last_step_was_local = false;
+
+  {
+    const detsim::profile::DetailScope tree_scope(detsim::profile::kTreeAdd);
+    state_tree_add(source_state, result.new_state, node, transition_choice);
+  }
+  detsim::search::audit::edge(source_state.ss_hash, result.new_state.ss_hash,
+                              node, 0, transition_choice, 0,
+                              static_cast<int>(CKPT_YES),
+                              result.property_violation);
+  ptmc_state.running_state = result.new_state;
+  for (int i = 0; i < NP; ++i)
+    ptmc_state.tracee_image_dirty[i] = false;
   return result;
 }
 
@@ -329,6 +636,11 @@ TransitionResult state_transition(const sys_state &source_state,
   }
   if (process_index < 0 || process_index >= NP)
     throw std::runtime_error("Transition process index out of range");
+  if (action == TransitionAction::CrashClean ||
+      action == TransitionAction::CrashPowerLoss) {
+    return execute_crash_restart(source_state, process_index,
+                                 action == TransitionAction::CrashPowerLoss);
+  }
   if (action != TransitionAction::Normal && action != TransitionAction::Timeout)
     throw std::runtime_error("Invalid transition action");
   if (action == TransitionAction::Timeout) {
@@ -377,6 +689,7 @@ TransitionResult state_transition(const sys_state &source_state,
   int thread_idx = ptmc_state.current_thread_idx[process_index];
   syscall_info executed = new_syscalls[process_index][thread_idx];
   int ckpt;
+  bool step_all_local = false;
   // A pending completion/timeout does not pass through syscall choice discovery.
   // Every action starts without the previous actor's cardinality, while an
   // explicit preset remains available to this action's actual syscall handler.
@@ -398,22 +711,40 @@ TransitionResult state_transition(const sys_state &source_state,
     ckpt = CKPT_YES;
   } else {
     detsim::profile::Scope syscall_scope(detsim::profile::kSyscall);
-    ckpt = exec_once(source_state, executed);
+    ckpt = exec_once(source_state, executed, &step_all_local);
+  }
+  if (ckpt == CKPT_DISCARD) {
+    // Discard means no guest step ran and tracee images remain identical to
+    // source_state; skip snapshot capture, assertions, commit, and tree add.
+    ptmc_state.running_state = source_state;
+    result.new_state = source_state;
+    result.code = CKPT_DISCARD;
+    result.property_violation = source_state.property_failed;
+    result.save_time = std::chrono::microseconds(0);
+    return result;
   }
   detsim::search::audit::syscall(action == TransitionAction::Timeout ? DETSIM_CHOICE_TIMEOUT : executed.nr);
   const int transition_choice = action == TransitionAction::Timeout ? DETSIM_CHOICE_TIMEOUT :
       (ptmc_state.n_choose ? ptmc_state.choose : -1);
   // Automatic execution may skip a blocked/exited thread. Attribute the
   // completed syscall to the actor that actually ran, preserving other slots.
+  const bool mt_canon = detsim::search::search_config().mt_canonical;
   thread_idx = ptmc_state.current_thread_idx[process_index];
-  if (requested_thread>=0 && thread_idx!=requested_thread)
+  if (!mt_canon && requested_thread>=0 && thread_idx!=requested_thread)
     throw std::runtime_error("Explicit transition actor changed during execution");
-  new_syscalls[process_index][thread_idx] = executed;
-  // A modeled clone publishes a stopped logical child during this transition.
-  // Carry its initial child-side syscall result into the candidate snapshot.
   const auto& runtime_child=ptmc_state.running_state.child[process_index];
-  for (size_t slot=source_state.child[process_index].threads.size(); slot<runtime_child.threads.size(); ++slot)
-    new_syscalls[process_index][slot]=runtime_child.si[slot];
+  if (thread_idx >= 0 && thread_idx < MAX_THREADS_PER_PROCESS)
+    new_syscalls[process_index][thread_idx] = executed;
+  if (mt_canon) {
+    const size_t limit = std::min(runtime_child.threads.size(), size_t(MAX_THREADS_PER_PROCESS));
+    for (size_t slot = 0; slot < limit; ++slot)
+      new_syscalls[process_index][slot] = runtime_child.si[slot];
+  } else {
+    // A modeled clone publishes a stopped logical child during this transition.
+    // Carry its initial child-side syscall result into the candidate snapshot.
+    for (size_t slot=source_state.child[process_index].threads.size(); slot<runtime_child.threads.size(); ++slot)
+      new_syscalls[process_index][slot]=runtime_child.si[slot];
+  }
 
   // Grant readiness without consuming a peer's data or publishing its return.
   {
@@ -446,8 +777,31 @@ TransitionResult state_transition(const sys_state &source_state,
     const detsim::profile::DetailScope user_state_scope(detsim::profile::kUserStateCapture);
     result.new_state.capture_user_state();
   }
-  // Property result and user state are committed with the product-state identity.
+  result.new_state.abstract_hash =
+      detsim::user_plugin::compute_abstract_state(result.new_state);
+  result.new_state.has_abstract_hash = true;
+  // Property result, fault accounting, and user state are committed with the
+  // product-state identity.
   result.new_state.property_failed = result.property_violation;
+  const auto &scfg = detsim::search::search_config();
+  if (scfg.fault_budget >= 0 && action != TransitionAction::Timeout &&
+      ptmc_state.n_choose > 0 && transition_choice >= 0)
+  {
+    const bool budget_exhausted =
+        source_state.faults_used >= static_cast<uint32_t>(scfg.fault_budget);
+    bool fault_taken = false;
+    if (!budget_exhausted)
+    {
+      if (executed.nr == SYS_recvfrom)
+        fault_taken = (ptmc_state.n_choose > 1 &&
+                       transition_choice == ptmc_state.n_choose - 1);
+      else if (executed.nr >= 0 && executed.nr < 450 &&
+               choose_many[executed.nr] > 0)
+        fault_taken = (transition_choice > 0);
+    }
+    if (fault_taken)
+      result.new_state.faults_used = source_state.faults_used + 1;
+  }
   {
     detsim::profile::Scope commit_scope(detsim::profile::kCheckpoint);
     const detsim::profile::DetailScope commit_detail(detsim::profile::kCommitMetadata);
@@ -459,6 +813,11 @@ TransitionResult state_transition(const sys_state &source_state,
   result.save_time =
       std::chrono::duration_cast<std::chrono::microseconds>(t4 - t3);
   result.code = static_cast<TransitionResultCode>(ckpt);
+  result.last_step_was_local =
+      (action == TransitionAction::Normal) &&
+      step_all_local &&
+      (ptmc_state.n_choose <= 1) &&
+      (ckpt == CKPT_YES);
 
   // add to state tree for future exploration
   {
@@ -555,6 +914,10 @@ static cpu_set_t tracee_startup_affinity[NP];
 /* Floor of the tracer's own [stack] mapping, parsed once before any fork.
  * start_tracee's child scrubs the exec-retained stack region above it. */
 static uintptr_t tracer_stack_floor = 0;
+/* Pre-resolved path to tools/libdetsim_smallstack.so when ThreadStackKB > 0. */
+static std::string g_smallstack_so_path;
+static std::string g_smallstack_kb_env;
+static std::string g_smallstack_preload_env;
 
 /* The startup prelude runs real loader code on the host, and that code reads
  * the two remaining host interfaces that ptrace cannot see: CPUID (whose
@@ -902,6 +1265,11 @@ static void start_tracee(int id)
     (void)write(STDERR_FILENO, message, sizeof(message) - 1);
     _exit(125);
   }
+  if (!g_smallstack_preload_env.empty() &&
+      is_dynamically_linked(ptmc_state.tracee[id].executable)) {
+    setenv("DETSIM_THREAD_STACK_KB", g_smallstack_kb_env.c_str(), 1);
+    setenv("LD_PRELOAD", g_smallstack_preload_env.c_str(), 1);
+  }
   signal(SIGINT, SIG_IGN);
   ptrace_right(PTRACE_TRACEME, 0, NULL, NULL);
   // detsim::ui::ui_printf("Will start executable %s\n",
@@ -939,6 +1307,39 @@ int state_initialization()
   if (sigprocmask(SIG_BLOCK,&blocked,&previous_mask))
     throw std::runtime_error("Cannot protect tracee startup from SIGTERM");
   try {
+    g_smallstack_so_path.clear();
+    g_smallstack_kb_env.clear();
+    g_smallstack_preload_env.clear();
+    const int stack_kb = detsim::search::search_config().thread_stack_kb;
+    if (stack_kb > 0) {
+      namespace fs = std::filesystem;
+      std::string candidate;
+      if (const char *env_so = getenv("DETSIM_SMALLSTACK_SO"); env_so && *env_so) {
+        candidate = env_so;
+      } else {
+        char exe_buf[PATH_MAX];
+        ssize_t exe_len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+        if (exe_len > 0) {
+          exe_buf[exe_len] = '\0';
+          fs::path p = fs::path(exe_buf).parent_path() / "tools" / "libdetsim_smallstack.so";
+          if (fs::exists(p)) candidate = p.string();
+        }
+        if (candidate.empty()) {
+          fs::path p = fs::current_path() / "tools" / "libdetsim_smallstack.so";
+          if (fs::exists(p)) candidate = p.string();
+        }
+      }
+      if (!candidate.empty() && fs::exists(candidate)) {
+        g_smallstack_so_path = candidate;
+        g_smallstack_kb_env = std::to_string(stack_kb);
+        const char *existing = getenv("LD_PRELOAD");
+        g_smallstack_preload_env =
+            (existing && *existing) ? (candidate + ":" + existing) : candidate;
+        LOG_INFO("ThreadStackKB=%d: enabling %s", stack_kb, candidate.c_str());
+      } else {
+        LOG_WARN("ThreadStackKB=%d requested, but libdetsim_smallstack.so not found", stack_kb);
+      }
+    }
     /* Anchor the child's pre-exec stack scrub: parse the tracer's own main
      * stack mapping once, in the parent, so the fork child never needs file
      * I/O. */
@@ -1011,6 +1412,7 @@ int state_initialization()
    * check_assertions() below: a PIE symbol observed through its link-time vaddr
    * misses the captured ranges. */
   dwarf_relocate_symbols();
+  resolve_choose_point_callers();
 
   sys_state first_state(syscall_info, nullptr, false);
   first_state.model_identity = ptmc_state.model_identity;
@@ -1021,8 +1423,16 @@ int state_initialization()
    * handover, so they are evaluated from the first transition onwards. */
   std::vector<std::string> failures;
   first_state.capture_user_state();
+  first_state.abstract_hash =
+      detsim::user_plugin::compute_abstract_state(first_state);
+  first_state.has_abstract_hash = true;
   first_state.property_failed = false;
   first_state.commit_metadata();
+  for (int node = 0; node < NP; ++node) {
+    ptmc_state.initial_ts_hash[node] = first_state.ts_hash[node];
+    ptmc_state.initial_boot_child[node] = first_state.child[node];
+    ptmc_state.initial_cwd[node] = first_state.child[node].fs_state.get_cwd();
+  }
   ptmc_state.running_state = first_state;
   for (int node=0; node<NP; ++node) ptmc_state.tracee_image_dirty[node]=false;
   return 0;

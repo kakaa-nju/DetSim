@@ -15,6 +15,8 @@
 #include "state/state_store.h"
 #include "user_plugin.h"
 #include "runtime_profile.h"
+#include "search/search_config.h"
+#include "dwarf_info.h"
 #include <filesystem>
 #include <limits>
 #include <new>
@@ -176,6 +178,8 @@ static void parse_fsmap(const json &cfg, const fs::path &cfg_dir)
   }
 
   // Initialize per-node filesystem state
+  const auto &scfg = detsim::search::search_config();
+  const bool enable_durability = scfg.crash.enabled && scfg.crash.power_loss;
   for (int i = 0; i < NP; i++)
   {
     if (!mappings.empty())
@@ -184,6 +188,11 @@ static void parse_fsmap(const json &cfg, const fs::path &cfg_dir)
     }
     ptmc_state.fs_states[i].set_cwd(workdir);
     ptmc_state.fs_states[i].capture_executable(ptmc_state.tracee[i].executable);
+    if (enable_durability)
+    {
+      ptmc_state.fs_states[i].track_durability = true;
+      ptmc_state.fs_states[i].durable_filesystem = ptmc_state.fs_states[i].filesystem;
+    }
   }
 }
 
@@ -214,10 +223,12 @@ static void parse_user_plugins(const json &cfg, const fs::path &cfg_dir)
   const std::string check = optional("UserCheck");
   const std::string state = optional("UserState");
   const std::string choose = optional("ChooseFunc");
+  const std::string abstract = optional("AbstractState");
   const std::string directory = cfg_dir.string();
   detsim::user_plugin::configure(check.empty() ? nullptr : check.c_str(),
       state.empty() ? nullptr : state.c_str(),
-      choose.empty() ? nullptr : choose.c_str(), directory.c_str());
+      choose.empty() ? nullptr : choose.c_str(), directory.c_str(),
+      abstract.empty() ? nullptr : abstract.c_str());
   const std::string legacy = cfg.value("Plugins", json::array()).empty() ? "" : "Plugins";
   if (!legacy.empty())
     LOG_WARN("Plugins entries use the internal plugin ABI and are not loaded by this build");
@@ -273,6 +284,55 @@ static void parse_choose_points(const json &cfg)
       /* Any syscall may be named here; analyze_choose rejects a choice point
        * that detsim cannot materialize, with the syscall name in the error. */
       choose_many[nr] = count;
+    }
+
+    if (nr >= 0 && (cp.contains("callers") || cp.contains("caller")))
+    {
+      if (cp.contains("callers") && cp.contains("caller"))
+        throw std::runtime_error("ChoosePoint cannot specify both 'caller' and 'callers'");
+      if (cp.contains("caller"))
+      {
+        if (!cp["caller"].is_string())
+          throw std::runtime_error("ChoosePoint 'caller' must be a string");
+        const std::string sym = cp["caller"].get<std::string>();
+        if (sym.empty())
+          throw std::runtime_error("ChoosePoint 'caller' must be non-empty");
+        choose_caller_names[nr].push_back(sym);
+      }
+      else
+      {
+        if (!cp["callers"].is_array())
+          throw std::runtime_error("ChoosePoint 'callers' must be an array of strings");
+        for (const auto &entry : cp["callers"])
+        {
+          if (!entry.is_string())
+            throw std::runtime_error("ChoosePoint 'callers' entry must be a string");
+          const std::string sym = entry.get<std::string>();
+          if (sym.empty())
+            throw std::runtime_error("ChoosePoint 'callers' entry must be non-empty");
+          choose_caller_names[nr].push_back(sym);
+        }
+      }
+    }
+  }
+}
+
+void resolve_choose_point_callers()
+{
+  for (int nr = 0; nr < 450; ++nr)
+  {
+    choose_caller_ranges[nr].clear();
+    if (choose_caller_names[nr].empty())
+      continue;
+    for (const auto &sym : choose_caller_names[nr])
+    {
+      uintptr_t start = 0, end = 0;
+      if (!dwarf_find_symbol_range(sym, start, end))
+        throw std::runtime_error("ChoosePoint caller symbol not found: " + sym);
+      choose_caller_ranges[nr].emplace_back(start, end);
+      LOG_INFO("ChoosePoint syscall %d caller %s -> [0x%lx, 0x%lx)",
+               nr, sym.c_str(), static_cast<unsigned long>(start),
+               static_cast<unsigned long>(end));
     }
   }
 }
@@ -340,6 +400,7 @@ void read_config(const char *cfg_file)
   // Parse all sections
   parse_tracees(cfg, cfg_dir);
   parse_addrs(cfg);
+  detsim::search::configure_search_config(cfg);
   parse_fsmap(cfg, cfg_dir);
   parse_assertions(cfg);
   detsim::configure_runtime_profile(cfg.value("RuntimeProfile", json::object()));
@@ -385,6 +446,9 @@ void read_config(const char *cfg_file)
   model["Choices"] = json::object();
   for (int nr = 0; nr < 450; ++nr)
     if (choose_many[nr]) model["Choices"][std::to_string(nr)] = choose_many[nr];
+  model["ChoiceCallers"] = json::object();
+  for (int nr = 0; nr < 450; ++nr)
+    if (!choose_caller_names[nr].empty()) model["ChoiceCallers"][std::to_string(nr)] = choose_caller_names[nr];
   std::vector<std::string> assertions(ptmc_state.assertions.begin(), ptmc_state.assertions.end());
   std::sort(assertions.begin(), assertions.end());
   model["Assertions"] = assertions;
@@ -392,7 +456,11 @@ void read_config(const char *cfg_file)
    * enumerated choices and the properties observed on each state. */
   model["user_plugins"] = cfg.value("UserCheck", std::string{}) + "|" +
       cfg.value("UserState", std::string{}) + "|" + cfg.value("ChooseFunc", std::string{});
+  const std::string abstract_plugin = cfg.value("AbstractState", std::string{});
+  if (!abstract_plugin.empty())
+    model["abstract_plugin"] = abstract_plugin;
   model["runtime"] = detsim::runtime_profile_identity();
+  model["search"] = detsim::search::search_config_identity();
   const auto canonical = model.dump();
   char identity[40];
   snprintf(identity, sizeof(identity), "detsim-model-v1:%016llx",

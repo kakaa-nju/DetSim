@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <xxhash.h>
 
 namespace fs = std::filesystem;
 
@@ -46,6 +47,7 @@ int (*g_check_fn)(void) = nullptr;
 int (*g_state_size_fn)(int) = nullptr;
 void (*g_state_save_fn)(int, void *) = nullptr;
 void (*g_state_load_fn)(int, const void *, int) = nullptr;
+uint64_t (*g_abstract_state_fn)(void) = nullptr;
 
 struct Module
 {
@@ -190,22 +192,29 @@ void reset()
   g_state_size_fn = nullptr;
   g_state_save_fn = nullptr;
   g_state_load_fn = nullptr;
+  g_abstract_state_fn = nullptr;
   modules.clear();
 }
 
 void configure(const char *check_source, const char *state_source,
-               const char *choose_source, const char *configuration_directory)
+               const char *choose_source, const char *configuration_directory,
+               const char *abstract_source)
 {
   reset();
   const std::string check = resolve_path(check_source, configuration_directory);
   const std::string state = resolve_path(state_source, configuration_directory);
   const std::string choose = resolve_path(choose_source, configuration_directory);
+  const std::string abstract = resolve_path(abstract_source, configuration_directory);
+
+  void *check_handle = nullptr;
+  void *state_handle = nullptr;
 
   if (!check.empty())
   {
     Module *module = load(check, true);
     if (module)
     {
+      check_handle = module->handle;
       g_check_fn = reinterpret_cast<int (*)(void)>(dlsym(module->handle, "check"));
       if (!g_check_fn)
         LOG_WARN("UserCheck plugin %s does not export check()", module->path.c_str());
@@ -229,6 +238,7 @@ void configure(const char *check_source, const char *state_source,
       handle = modules.front()->handle;
     if (handle)
     {
+      state_handle = handle;
       g_state_size_fn = reinterpret_cast<int (*)(int)>(dlsym(handle, "user_state_size"));
       g_state_save_fn = reinterpret_cast<void (*)(int, void *)>(dlsym(handle, "user_state_save"));
       g_state_load_fn = reinterpret_cast<void (*)(int, const void *, int)>(dlsym(handle, "user_state_load"));
@@ -236,6 +246,36 @@ void configure(const char *check_source, const char *state_source,
                g_state_size_fn ? "yes" : "no", g_state_save_fn ? "yes" : "no",
                g_state_load_fn ? "yes" : "no");
     }
+  }
+  if (!abstract.empty())
+  {
+    const std::string object = built_object_path(abstract);
+    void *handle = module_handle_for_object(object);
+    if (!handle)
+    {
+      Module *module = load(abstract, true);
+      if (module)
+        handle = module->handle;
+    }
+    if (!handle)
+      throw std::runtime_error("cannot load AbstractState plugin " + abstract);
+    g_abstract_state_fn = reinterpret_cast<uint64_t (*)(void)>(
+        dlsym(handle, "abstract_state"));
+    if (!g_abstract_state_fn)
+      throw std::runtime_error("AbstractState plugin " + abstract +
+                               " does not export abstract_state()");
+    LOG_INFO("AbstractState hook loaded from %s", object.c_str());
+  }
+  else
+  {
+    if (check_handle)
+      g_abstract_state_fn = reinterpret_cast<uint64_t (*)(void)>(
+          dlsym(check_handle, "abstract_state"));
+    if (!g_abstract_state_fn && state_handle && state_handle != check_handle)
+      g_abstract_state_fn = reinterpret_cast<uint64_t (*)(void)>(
+          dlsym(state_handle, "abstract_state"));
+    if (g_abstract_state_fn)
+      LOG_INFO("AbstractState hook resolved from UserCheck/UserState plugin");
   }
   if (!choose.empty())
   {
@@ -269,6 +309,64 @@ bool check_state(const sys_state &state, int process)
   return g_check_fn() != 0;
 }
 
+uint64_t compute_abstract_state(const sys_state &state)
+{
+  if (g_abstract_state_fn)
+    return g_abstract_state_fn();
+
+  auto *raw = XXH64_createState();
+  if (!raw)
+    throw std::bad_alloc();
+  std::unique_ptr<XXH64_state_t, decltype(&XXH64_freeState)> hasher(
+      raw, XXH64_freeState);
+  XXH64_reset(hasher.get(), 0x4441425354524143ULL);
+  auto feed = [&](const auto &value) {
+    XXH64_update(hasher.get(), &value, sizeof(value));
+  };
+  for (int i = 0; i < NP; ++i)
+  {
+    feed(state.status[i]);
+    const auto &child = state.child[i];
+    const int tidx = child.current_thread_idx;
+    const int last_nr = (tidx >= 0 && tidx < MAX_THREADS_PER_PROCESS)
+                            ? child.si[tidx].nr
+                            : -1;
+    feed(last_nr);
+    const uint32_t thread_count = static_cast<uint32_t>(child.threads.size());
+    feed(thread_count);
+    for (const auto &thr : child.threads)
+    {
+      if (!thr.alive)
+        continue;
+      const uint8_t has_pending = thr.pending_syscall.has_value() ? 1 : 0;
+      feed(has_pending);
+      if (has_pending)
+      {
+        const uint8_t reason = static_cast<uint8_t>(thr.pending_syscall->reason);
+        const int pnr = thr.pending_syscall->nr;
+        feed(reason);
+        feed(pnr);
+      }
+    }
+    uint64_t udp_queued = 0;
+    for (const auto &[fd, queue] : child.sock_state.udp_recv_buffers())
+    {
+      (void)fd;
+      udp_queued += queue.size();
+    }
+    feed(udp_queued);
+    uint64_t tcp_buffered = 0;
+    for (const auto &[fd, conn] : child.sock_state.tcp_connections())
+    {
+      (void)fd;
+      for (const auto &chunk : conn.recv_buffer)
+        tcp_buffered += chunk.size();
+    }
+    feed(tcp_buffered);
+  }
+  return XXH64_digest(hasher.get());
+}
+
 std::string describe()
 {
   if (modules.empty())
@@ -277,6 +375,8 @@ std::string describe()
   for (const auto &module : modules)
     out += "- " + module->path + "\n";
   out += std::string("Check hook: ") + (g_check_fn ? "yes" : "no") + "\n";
+  if (g_abstract_state_fn)
+    out += "Abstract state hook: yes\n";
   if (user_state_enabled())
     out += "User state hooks: yes\n";
   int choices = 0;

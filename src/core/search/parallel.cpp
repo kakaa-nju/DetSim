@@ -6,7 +6,9 @@
 #include "object_transport.h"
 #include "compatibility.h"
 #include "worker.h"
+#include "search_config.h"
 #include "config.h"
+#include "user_plugin.h"
 #include "monitor.h"
 #include "runtime_profile.h"
 #include "state/sysstate_store.h"
@@ -27,6 +29,7 @@
 #include <stdexcept>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <fcntl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -310,7 +313,25 @@ Report run_parallel(const sys_state& root, const Options& options) {
         fs::permissions(executable, fs::perms::owner_read | fs::perms::owner_exec);
         journal = std::make_unique<Journal>(base / "journal.jsonl");
         journal->write({{"event","bootstrap_environment"},{"changed_names",environment_change_names()}});
-        frontier = std::make_unique<Frontier>(options.depth, options.policy, options.priority);
+        std::unordered_map<StateKey, uint64_t> state_abs;
+        std::unordered_map<uint64_t, uint64_t> abs_hits;
+        const auto record_abs = [&](const sys_state& st) {
+            const uint64_t abs = st.has_abstract_hash
+                ? st.abstract_hash
+                : detsim::user_plugin::compute_abstract_state(st);
+            const auto [it, inserted] = state_abs.emplace(st.ss_hash, abs);
+            if (inserted) ++abs_hits[abs];
+        };
+        Frontier::Priority priority_fn = options.priority;
+        if (options.policy == Policy::Priority && !priority_fn) {
+            priority_fn = [&](StateKey key, uint64_t depth) -> int64_t {
+                const auto it = state_abs.find(key);
+                const uint64_t hits = (it == state_abs.end()) ? 0 : abs_hits[it->second];
+                return static_cast<int64_t>(std::min<uint64_t>(hits, 1'000'000)) * 1024 +
+                       static_cast<int64_t>(std::min<uint64_t>(depth, 1023));
+            };
+        }
+        frontier = std::make_unique<Frontier>(options.depth, options.policy, std::move(priority_fn));
         // Validate/export once before launching; per-task transport reads saved
         // state, never coordinator live memory or current UI bindings.
         if (options.storage == Options::Storage::Shared) {
@@ -321,6 +342,7 @@ Report run_parallel(const sys_state& root, const Options& options) {
             snapshot::publish_shared_state(root.ss_hash, *pool);
         } else (void)snapshot::export_bundle(root.ss_hash);
         remember_roots(root);
+        record_abs(root);
         frontier->admit(root.ss_hash);
         Subreaper subreaper;
         std::vector<std::unique_ptr<Worker>> workers;
@@ -390,7 +412,7 @@ Report run_parallel(const sys_state& root, const Options& options) {
                         auto ready = pool ? snapshot::load_shared_state(ticket->state, root.model_identity, *pool)
                                           : snapshot::ReadyState{sys_state(ticket->state), {}};
                         const auto& source = ready.state;
-                        if (!pool) ready.actors = enabled_actor_actions(source);
+                        if (!pool) ready.actors = enumerated_actor_actions(source);
                         worker.source_budget = source.error_bound; worker.source_violation = source.property_failed;
                         for (const auto& actor : ready.actors) worker.actors.insert(action_key(actor));
                         journal->write({{"event","lease"},{"worker",worker.id},{"lease",ticket->lease_id},
@@ -488,7 +510,9 @@ Report run_parallel(const sys_state& root, const Options& options) {
                     require(edge->lease_id == ticket.lease_id && edge->source == ticket.state && ticket.may_expand,
                             "Worker edge source/lease mismatch");
                     require(worker.actors.count(action_key(edge->actor)), "Worker edge actor is not enabled at source");
-                    require((edge->actor.action == TransitionAction::Timeout && edge->choice == -2) ||
+                    require((edge->actor.action == TransitionAction::Timeout && edge->choice == DETSIM_CHOICE_TIMEOUT) ||
+                            (edge->actor.action == TransitionAction::CrashClean && edge->choice == DETSIM_CHOICE_CRASH_CLEAN) ||
+                            (edge->actor.action == TransitionAction::CrashPowerLoss && edge->choice == DETSIM_CHOICE_CRASH_POWERLOSS) ||
                             (edge->actor.action == TransitionAction::Normal && edge->choice >= -1), "Invalid worker edge choice");
                     require(edge->result_code >= CKPT_NO && edge->result_code <= CKPT_STOP,
                             "Invalid/discarded worker edge result");
@@ -508,6 +532,7 @@ Report run_parallel(const sys_state& root, const Options& options) {
                                              : snapshot::import_bundle(edge->bundle, root.model_identity);
                     require(edge->property_violation == target.property_failed, "Worker property result differs from saved state");
                     remember_roots(target);
+                    record_abs(target);
                     worker.channel->confirm_objects();
                     if (edge->property_violation) worker.violation = edge->target;
                     worker.successors.push_back(edge->target); ++report.attempted_edges;
@@ -515,7 +540,9 @@ Report run_parallel(const sys_state& root, const Options& options) {
                     journal->write({{"event","edge"},{"worker",worker.id},{"lease",ticket.lease_id},
                                    {"source",edge->source},{"target",edge->target},{"process",edge->actor.process},
                                    {"thread",edge->actor.thread},{"choice",edge->choice},{"choice_count",edge->choice_count},
-                                   {"action",edge->actor.action == TransitionAction::Timeout ? "timeout" : "normal"},
+                                   {"action",edge->actor.action == TransitionAction::Timeout ? "timeout" :
+                                             edge->actor.action == TransitionAction::CrashClean ? "clean_crash" :
+                                             edge->actor.action == TransitionAction::CrashPowerLoss ? "powerloss_crash" : "normal"},
                                    {"result_code",edge->result_code},{"violation",edge->property_violation}});
                     // A validated counterexample is existential evidence. It
                     // survives loss of the worker before its completion receipt;
@@ -542,8 +569,14 @@ Report run_parallel(const sys_state& root, const Options& options) {
                 } else {
                     require(!worker.violation && !worker.source_violation, "Worker completion omitted property violation");
                     if (done->kind == wire::DoneKind::Expanded) {
+                        const bool ample_ok =
+                            search_config().por == PorMode::Ample &&
+                            done->ample_pruned &&
+                            !worker.choices.empty() &&
+                            done->emitted == worker.successors.size();
                         require(ticket.may_expand && worker.source_budget > 0 && !worker.actors.empty() &&
-                                worker.choices.size() == worker.actors.size(), "Incomplete worker actor expansion");
+                                (worker.choices.size() == worker.actors.size() || ample_ok),
+                                "Incomplete worker actor expansion");
                         for (const auto& [actor, choices] : worker.choices) {
                             const auto count = worker.choice_counts.at(actor);
                             if (count == 0) require(choices.size() == 1 && *choices.begin() < 0, "Invalid fixed worker choice set");
@@ -578,6 +611,7 @@ Report run_parallel(const sys_state& root, const Options& options) {
         // coordinator's running tracees and selected saved state remain intact.
         if (violation) for (const auto& worker : workers) frontier->worker_lost(worker->id);
         for (const auto& worker : workers) transport_report(*worker, *journal);
+        report.unique_abstract_states = abs_hits.size();
         workers.clear();
         subreaper.cleanup();
         check_interrupted();
@@ -603,6 +637,7 @@ Report run_parallel(const sys_state& root, const Options& options) {
                 journal->write({{"event","node"},{"state",key},{"depth",node.depth},{"phase",phase_name(node.phase)}});
             journal->write({{"event","summary"},{"worker_locality",roots_locality ? "roots" : "none"},{"status",static_cast<int>(report.status)},{"nodes",report.nodes},
                            {"edges",report.edges},{"attempted_edges",report.attempted_edges},{"retries",report.retries},{"elapsed_seconds",report.elapsed_seconds},
+                           {"unique_abstract_states",report.unique_abstract_states},
                            {"error",report.error},{"violation",report.property_violation},
                            {"locality_requests",locality_requests},{"locality_candidates",locality_candidates},
                            {"locality_original_overlap",locality_original_overlap},{"locality_selected_overlap",locality_selected_overlap},

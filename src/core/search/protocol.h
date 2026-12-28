@@ -50,6 +50,7 @@ struct Done {
     StateKey source = 0;
     DoneKind kind = DoneKind::Expanded;
     uint64_t emitted = 0;
+    bool ample_pruned = false;
 };
 struct Error { uint64_t lease_id = 0; StateKey source = 0; std::string reason; };
 struct Shutdown {};

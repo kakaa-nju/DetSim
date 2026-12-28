@@ -29,6 +29,7 @@ struct Report {
     std::optional<StateKey> violation_state;
     uint64_t nodes = 0, edges = 0, attempted_edges = 0, retries = 0;
     uint64_t local_completions = 0;
+    uint64_t unique_abstract_states = 0;
     uint64_t locality_requests = 0, locality_candidates = 0;
     uint64_t locality_original_overlap = 0, locality_selected_overlap = 0;
     uint64_t remote_tasks_with_history = 0, remote_original_overlap = 0, remote_selected_overlap = 0;

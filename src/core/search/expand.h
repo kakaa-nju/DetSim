@@ -22,6 +22,7 @@
 #include "scheduler.h"
 #include "state/state.h"
 
+#include <functional>
 #include <vector>
 
 namespace detsim::search
@@ -40,6 +41,9 @@ struct ExpandOptions
   /* Execute one uniformly random enabled actor and then report the source
    * exhausted. The random walk uses this; it makes no completeness claim. */
   bool random_actor = false;
+  /* Optional cycle proviso callback for ample-set POR: return true if the
+   * candidate successor hash may close a cycle (e.g. on-stack / visited). */
+  std::function<bool(hash_type)> is_cycle_target = {};
 };
 
 class Expansion
@@ -66,6 +70,9 @@ class Expansion
    * product state. */
   void rebind(const sys_state& source) { source_ = &source; }
 
+  /* True when ample-set POR pruned one or more sibling actors at this source. */
+  bool ample_pruned() const { return ample_pruned_; }
+
   private:
   const sys_state* source_;
   std::vector<ActorAction> actors_;
@@ -76,6 +83,7 @@ class Expansion
   int cardinality_ = -1;
   bool actor_started_ = false;
   bool random_done_ = false;
+  bool ample_pruned_ = false;
   size_t current_actor_ = 0;
 };
 
