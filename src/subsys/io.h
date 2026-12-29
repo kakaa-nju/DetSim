@@ -7,6 +7,7 @@
 
 // One virtual descriptor boundary for files, stdio, pipes, sockets and epoll.
 long emu_read(int fd, void* destination, size_t count);
+long emu_readv(int fd, const struct iovec* guest, size_t raw_count);
 long emu_write(int fd, const void* source, size_t count);
 long emu_writev(int fd, const struct iovec* guest, size_t raw_count);
 long emu_pread64(int fd, void* destination, size_t count, int64_t offset);

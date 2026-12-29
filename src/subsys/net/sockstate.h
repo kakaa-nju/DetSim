@@ -101,6 +101,8 @@ struct Socket
   int keep_idle = 7200;
   int keep_interval = 75;
   int keep_count = 9;
+  bool shut_rd = false;
+  bool shut_wr = false;
 
   Socket()
       : fd(-1), domain(0), type(0), protocol(0), bound(false), local_addr{}, connected(false),
@@ -201,6 +203,15 @@ class SockState
 
   /* recv(fd, buf, len, flags) -> bytes_recv or -errno (TCP only) */
   ssize_t do_recv(int fd, void *buf, size_t len, int flags);
+
+  /* Non-destructive TCP/UDP read staging + commit (used by readv) */
+  ssize_t peek_tcp_bytes(int fd, size_t max_len, std::string &out) const;
+  void consume_tcp_bytes(int fd, size_t count);
+  ssize_t peek_udp_bytes(int fd, size_t max_len, std::string &out) const;
+  void consume_udp_front(int fd);
+
+  /* shutdown(fd, how) -> 0 or -errno */
+  int do_shutdown(int fd, int how);
 
   /* Number of recvfrom choices: queued datagrams plus one timeout branch,
    * or 0 when the queue is empty or the fd is not a datagram socket. */
@@ -322,6 +333,9 @@ class SockState
 
   /* Helper: find socket by bound port (for UDP routing) */
   int find_socket_by_port(uint16_t port) const;
+
+  /* Helper: deliver FIN/EOF marker to connected TCP peer */
+  void notify_peer_eof(const Socket &sock);
 };
 
 /* ==============================================================================
@@ -365,6 +379,7 @@ int emu_getsockopt(int sockfd, int level, int optname, void *optval,
 
 int emu_accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags);
 int emu_accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
+int emu_shutdown(int sockfd, int how);
 
 typedef std::deque<UdpDatagram> udp_buffer;
 

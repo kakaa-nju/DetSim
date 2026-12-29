@@ -1,0 +1,13 @@
+{
+  "Loglevel": 0,
+  "Nodes": 1,
+  "Tracee": [["./local_syscalls"]],
+  "Addr": ["192.168.0.1"],
+  "WorkingDir": "/",
+  "FSMap": [],
+  "Checkpoint": ["write", "readv", "shutdown", "chmod", "fchmod", "fchmodat"],
+  "RuntimeProfile": {
+    "fixed_layout": true,
+    "startup_syscall": 11
+  }
+}

@@ -692,6 +692,27 @@ void format(char *buf, int pid, hash_type ts_hash)
       snprintf(body_buf, 1024 - prefix_len, "getsockopt(fd=%ld, level=%ld, optname=%ld)",
                info.args[0], info.args[1], info.args[2]);
       break;
+    case SYS_shutdown:
+      snprintf(body_buf, 1024 - prefix_len, "shutdown(fd=%ld, how=%ld)",
+               info.args[0], info.args[1]);
+      break;
+
+    case SYS_readv:
+      snprintf(body_buf, 1024 - prefix_len, "readv(fd=%ld, iov=%p, iovcnt=%ld)",
+               info.args[0], (void *)info.args[1], info.args[2]);
+      break;
+    case SYS_chmod:
+      snprintf(body_buf, 1024 - prefix_len, "chmod(path=%p, mode=0%lo)",
+               (void *)info.args[0], info.args[1]);
+      break;
+    case SYS_fchmod:
+      snprintf(body_buf, 1024 - prefix_len, "fchmod(fd=%ld, mode=0%lo)",
+               info.args[0], info.args[1]);
+      break;
+    case SYS_fchmodat:
+      snprintf(body_buf, 1024 - prefix_len, "fchmodat(dirfd=%ld, path=%p, mode=0%lo)",
+               info.args[0], (void *)info.args[1], info.args[2]);
+      break;
 
     case SYS_fsync:
       snprintf(body_buf, 1024 - prefix_len, "fsync(%ld)", info.args[0]);

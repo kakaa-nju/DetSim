@@ -53,8 +53,10 @@ bool emu_syscall_choice_supported(int nr)
     case SYS_getsockopt:
     case SYS_getsockname:
     case SYS_getpeername:
+    case SYS_shutdown:
     /* filesystem and descriptor calls */
     case SYS_read:
+    case SYS_readv:
     case SYS_write:
     case SYS_writev:
     case SYS_pread64:
@@ -85,6 +87,9 @@ bool emu_syscall_choice_supported(int nr)
     case SYS_mkdir:
     case SYS_mkdirat:
     case SYS_rmdir:
+    case SYS_chmod:
+    case SYS_fchmod:
+    case SYS_fchmodat:
     case SYS_ftruncate:
     case SYS_fallocate:
     case SYS_fadvise64:

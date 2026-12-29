@@ -36,6 +36,8 @@ long emu_getcwd(char* destination, size_t size);
 long emu_chdir(const char *path);
 long emu_vfs_mkdirat(int dirfd, const char* path, mode_t mode);
 long emu_vfs_rmdir(int dirfd, const char* path);
+long emu_vfs_fchmodat(int dirfd, const char* path, mode_t mode);
+long emu_vfs_fchmod(int fd, mode_t mode);
 long emu_memfd_create(const char* name, unsigned int flags);
 long emu_flock(int fd, int operation);
 long emu_eventfd2(unsigned int initval, int flags);
@@ -209,6 +211,8 @@ class FileSystemState
   int do_ftruncate(int fd, int64_t length);
   int do_mkdirat(int dirfd, const std::string& path, mode_t mode);
   int do_rmdir(int dirfd, const std::string& path);
+  int do_fchmodat(int dirfd, const std::string& path, mode_t mode);
+  int do_fchmod(int fd, mode_t mode);
   int do_memfd_create(const std::string& name, unsigned int flags);
   // Implementation staging bound, not a Linux file-size/resource limit.
   static constexpr uint64_t maximum_dense_growth = 64ULL * 1024 * 1024;

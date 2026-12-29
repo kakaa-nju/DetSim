@@ -77,6 +77,7 @@ int handle(pid_t pid, syscall_info &info) {
         case SYS_getsockopt:  return handle_getsockopt(pid, info);
         case SYS_getsockname: return handle_getsockname(pid, info);
         case SYS_getpeername: return handle_getpeername(pid, info);
+        case SYS_shutdown:    return handle_shutdown(pid, info);
         case SYS_poll: return handle_poll(pid, info);
         case SYS_epoll_create: return handle_epoll_create(pid, info);
         case SYS_epoll_create1: return handle_epoll_create1(pid, info);
@@ -201,6 +202,16 @@ int handle_getpeername(pid_t pid, syscall_info& info) {
     tracee_set_rax(pid,result);info.rval=result;return CKPT_NO;
 }
 
+int handle_shutdown(pid_t pid, syscall_info& info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
+    const long result = emu_shutdown(static_cast<int>(info.args[0]),
+                                     static_cast<int>(info.args[1]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
 int handle_epoll_create1(pid_t pid, syscall_info &info) {
     long ret = emu_epoll_create1(info.args[0]);
     tracee_set_rax(pid, ret);
@@ -251,6 +262,7 @@ int handle(pid_t pid, syscall_info &info) {
         case SYS_open:      return handle_open(pid, info);
         case SYS_openat:    return handle_openat(pid, info);
         case SYS_read:      return handle_read(pid, info);
+        case SYS_readv:     return handle_readv(pid, info);
         case SYS_write:     return handle_write(pid, info);
         case SYS_writev:    return handle_writev(pid, info);
         case SYS_pread64:   return handle_pread64(pid, info);
@@ -263,6 +275,9 @@ int handle(pid_t pid, syscall_info &info) {
         case SYS_mkdir:     return handle_mkdir(pid, info);
         case SYS_mkdirat:   return handle_mkdirat(pid, info);
         case SYS_rmdir:     return handle_rmdir(pid, info);
+        case SYS_chmod:     return handle_chmod(pid, info);
+        case SYS_fchmod:    return handle_fchmod(pid, info);
+        case SYS_fchmodat:  return handle_fchmodat(pid, info);
         case SYS_memfd_create: return handle_memfd_create(pid, info);
         case SYS_flock:     return handle_flock(pid, info);
         case SYS_eventfd:   return handle_eventfd(pid, info);
@@ -346,6 +361,17 @@ static long emu_read_with_choice(pid_t pid, syscall_info& info) {
 int handle_read(pid_t pid, syscall_info &info) {
     long ret = emu_read_with_choice(pid, info);
     return finish_io_call(pid,info,ret);
+}
+
+int handle_readv(pid_t pid, syscall_info &info) {
+    long ret;
+    if (auto chosen = emu_choose_result(pid, info))
+        ret = *chosen;
+    else
+        ret = emu_readv(static_cast<int>(info.args[0]),
+                        reinterpret_cast<const iovec*>(info.args[1]),
+                        info.args[2]);
+    return finish_io_call(pid, info, ret);
 }
 
 int handle_write(pid_t pid, syscall_info &info) {
@@ -445,6 +471,39 @@ int handle_mkdir(pid_t pid, syscall_info &info) {
     const long result = emu_vfs_mkdirat(AT_FDCWD,
         reinterpret_cast<const char*>(info.args[0]),
         static_cast<mode_t>(info.args[1]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_chmod(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
+    const long result = emu_vfs_fchmodat(AT_FDCWD,
+        reinterpret_cast<const char*>(info.args[0]),
+        static_cast<mode_t>(info.args[1]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_fchmod(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
+    const long result = emu_vfs_fchmod(static_cast<int>(info.args[0]),
+        static_cast<mode_t>(info.args[1]));
+    tracee_set_rax(pid, result);
+    info.rval = result;
+    return CKPT_YES;
+}
+
+int handle_fchmodat(pid_t pid, syscall_info &info) {
+    if (auto chosen = emu_choose_result(pid, info))
+        return finish_direct_call(pid, info, *chosen);
+    // Linux x86-64 SYS_fchmodat takes only 3 arguments (dirfd, pathname, mode).
+    const long result = emu_vfs_fchmodat(static_cast<int>(info.args[0]),
+        reinterpret_cast<const char*>(info.args[1]),
+        static_cast<mode_t>(info.args[2]));
     tracee_set_rax(pid, result);
     info.rval = result;
     return CKPT_YES;
