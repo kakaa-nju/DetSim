@@ -84,6 +84,7 @@ void validate_timed_pending(const PendingSyscall& pending)
         /* Blocking data/socket calls without an explicit timeout: the finite
          * default wait deadline is the only way to complete them. */
         case SYS_read:
+        case SYS_readv:
         case SYS_write:
         case SYS_recvfrom:
         case SYS_accept:

@@ -20,7 +20,7 @@ bool epoll_call(int nr) {
   return nr == SYS_epoll_wait || nr == SYS_epoll_pwait || nr == SYS_epoll_pwait2;
 }
 bool data_call(int nr) {
-  return nr == SYS_read || nr == SYS_write || nr == SYS_recvfrom ||
+  return nr == SYS_read || nr == SYS_readv || nr == SYS_write || nr == SYS_recvfrom ||
          nr == SYS_accept || nr == SYS_accept4;
 }
 }
@@ -127,6 +127,7 @@ bool retry_pending_io(int node, pid_t tid, syscall_info& call) {
   long result;
   switch (call.nr) {
     case SYS_read: result = emu_read(a[0], reinterpret_cast<void*>(a[1]), a[2]); break;
+    case SYS_readv: result = emu_readv(a[0], reinterpret_cast<const iovec*>(a[1]), a[2]); break;
     case SYS_write: result = emu_write(a[0], reinterpret_cast<void*>(a[1]), a[2]); break;
     case SYS_recvfrom:
       result = ptmc_state.sock_states[node].do_recvfrom(a[0], reinterpret_cast<void*>(a[1]),

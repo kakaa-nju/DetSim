@@ -99,6 +99,7 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
         case SYS_getsockopt:
         case SYS_getsockname:
         case SYS_getpeername:
+        case SYS_shutdown:
             return SyscallRoute(SyscallCategory::EMULATED,
                                SyscallAction::EMULATE,
                                "Network syscall - emulated");
@@ -140,6 +141,7 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
         case SYS_open:
         case SYS_openat:
         case SYS_read:
+        case SYS_readv:
         case SYS_write:
         case SYS_writev:
         case SYS_pread64: case SYS_pwrite64: case SYS_pwritev:
@@ -153,6 +155,7 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
         case SYS_fcntl:
         case SYS_unlink: case SYS_unlinkat: case SYS_rename: case SYS_renameat: case SYS_renameat2:
         case SYS_mkdir: case SYS_mkdirat: case SYS_rmdir:
+        case SYS_chmod: case SYS_fchmod: case SYS_fchmodat:
         case SYS_ftruncate:
         case SYS_fallocate:
         case SYS_fadvise64:
@@ -178,10 +181,9 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
 
         // These operations must not escape into the host descriptor namespace.
         case SYS_dup: case SYS_dup2: case SYS_dup3:
-        case SYS_readv:
         case SYS_preadv: case SYS_preadv2: case SYS_pwritev2:
         case SYS_sendmsg: case SYS_recvmsg: case SYS_sendmmsg: case SYS_recvmmsg:
-        case SYS_socketpair: case SYS_shutdown:
+        case SYS_socketpair:
         case SYS_ppoll: case SYS_select:
         case SYS_sendfile: case SYS_splice: case SYS_tee: case SYS_vmsplice: case SYS_copy_file_range:
         case SYS_getdents:
@@ -194,7 +196,6 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
         case SYS_creat: case SYS_openat2: case SYS_truncate:
         case SYS_link: case SYS_linkat: case SYS_symlink: case SYS_symlinkat:
         case SYS_mknod: case SYS_mknodat:
-        case SYS_chmod: case SYS_fchmod: case SYS_fchmodat:
         case SYS_chown: case SYS_lchown: case SYS_fchown: case SYS_fchownat:
         case SYS_utime: case SYS_utimes: case SYS_utimensat: case SYS_futimesat:
         case SYS_setxattr: case SYS_lsetxattr: case SYS_fsetxattr:
@@ -260,6 +261,7 @@ bool SyscallDispatcher::needs_checkpoint(int syscall_nr) const
         case SYS_listen:
         case SYS_accept:
         case SYS_accept4:
+        case SYS_shutdown:
         case SYS_open:
         case SYS_openat:
         case SYS_clone:
@@ -384,6 +386,7 @@ int SyscallDispatcher::on_exit(pid_t pid, syscall_info& info)
         case SYS_getsockopt:
         case SYS_getsockname:
         case SYS_getpeername:
+        case SYS_shutdown:
         case SYS_poll:
         case SYS_epoll_create:
         case SYS_epoll_create1:
@@ -397,6 +400,7 @@ int SyscallDispatcher::on_exit(pid_t pid, syscall_info& info)
         case SYS_open:
         case SYS_openat:
         case SYS_read:
+        case SYS_readv:
         case SYS_write:
         case SYS_writev:
         case SYS_pread64:
@@ -408,6 +412,9 @@ int SyscallDispatcher::on_exit(pid_t pid, syscall_info& info)
         case SYS_mkdir:
         case SYS_mkdirat:
         case SYS_rmdir:
+        case SYS_chmod:
+        case SYS_fchmod:
+        case SYS_fchmodat:
         case SYS_memfd_create:
         case SYS_flock:
         case SYS_eventfd:
@@ -764,9 +771,11 @@ bool is_global_or_nondet_syscall(int tracee_idx, const syscall_info& info)
         case SYS_eventfd:
         case SYS_eventfd2:
         case SYS_close:
+        case SYS_shutdown:
             return true;
 
         case SYS_read:
+        case SYS_readv:
             return is_ipc_fd(static_cast<int>(info.args[0]));
 
         case SYS_write:
@@ -779,6 +788,9 @@ bool is_global_or_nondet_syscall(int tracee_idx, const syscall_info& info)
         case SYS_pwritev:
         case SYS_ftruncate:
         case SYS_fallocate:
+        case SYS_chmod:
+        case SYS_fchmod:
+        case SYS_fchmodat:
         case SYS_fsync:
         case SYS_fdatasync:
         case SYS_rename:
@@ -884,6 +896,7 @@ bool is_intra_process_syscall(int tracee_idx, const syscall_info& info)
             return true;
 
         case SYS_read:
+        case SYS_readv:
             return is_intra_ipc_fd(static_cast<int>(info.args[0]));
 
         case SYS_write:

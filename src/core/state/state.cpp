@@ -430,7 +430,7 @@ void tracee_state::validate_io_state() const
     const int fd=static_cast<int>(call.args[0]);
     require(manager.is_allocated(fd));
     const auto kind=manager.get_fd_type(fd);
-    if(call.nr==SYS_read || call.nr==SYS_write)
+    if(call.nr==SYS_read || call.nr==SYS_readv || call.nr==SYS_write)
       require(kind==FdType::PIPE || kind==FdType::SOCKET || kind==FdType::EVENTFD);
     else if(call.nr==SYS_recvfrom || call.nr==SYS_accept || call.nr==SYS_accept4) require(kind==FdType::SOCKET);
     else require(kind==FdType::EPOLL);
@@ -484,6 +484,7 @@ void tracee_state::validate_io_state() const
     require(connections.contains(fd) == socket.connected);
     require(!socket.connected || (socket.type == SOCK_STREAM && !socket.listening));
     require(!socket.listening || (socket.type == SOCK_STREAM && socket.bound && socket.backlog >= 0));
+    require(!(socket.shut_rd || socket.shut_wr) || socket.connected || socket.listening);
     if (!socket.listening) require(socket.pending_connections.empty() && socket.established_connections.empty());
     std::set<uint64_t> pending;
     for (uint64_t endpoint : socket.pending_connections) {

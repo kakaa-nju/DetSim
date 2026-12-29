@@ -26,13 +26,64 @@ void require_file(int fd) {
   if (!files().open_files.contains(fd))
     throw std::runtime_error("Descriptor registry has no corresponding file payload");
 }
-bool writev_range_ok(uintptr_t address,size_t length) {
+bool iovec_range_ok(uintptr_t address,size_t length) {
   if (address>uintptr_t(INTPTR_MAX) || length>uintptr_t(INTPTR_MAX)-address) return false;
   // L4/L5/LAM limits are not captured. Admit only the common low domain,
   // excluding its final guard page, even for a zero-length payload base.
   constexpr uintptr_t low_user_limit=(uintptr_t(1)<<47)-4096;
   if (address>=low_user_limit || length>low_user_limit-address)
-    throw std::runtime_error("Unsupported writev high user address range");
+    throw std::runtime_error("Unsupported iovec high user address range");
+  return true;
+}
+
+long import_guest_iovecs(pid_t pid, const iovec* guest, size_t raw_count,
+                         std::vector<iovec>& entries, size_t& total,
+                         const char* op_name) {
+  const uint32_t count = static_cast<uint32_t>(raw_count);
+  if (count > 1024) return -EINVAL;
+  const auto metadata = reinterpret_cast<uintptr_t>(guest);
+  // The kernel preflights the complete metadata span before importing item 0.
+  // A zero count must not inspect the metadata pointer at all.
+  if (count && !iovec_range_ok(metadata, count * sizeof(iovec))) return -EFAULT;
+  entries.resize(count);
+  // Linux imports all metadata before checking any payload address. Within
+  // each item it reads len then base before rejecting a negative length,
+  // without consulting the next item after that rejection.
+  for (size_t i = 0; i < count; ++i) {
+    const auto item = metadata + i * sizeof(iovec);
+    if (!guest_read_exact(pid, reinterpret_cast<const void*>(item + offsetof(iovec, iov_len)),
+                          &entries[i].iov_len, sizeof(entries[i].iov_len))) return -EFAULT;
+    if (!guest_read_exact(pid, reinterpret_cast<const void*>(item + offsetof(iovec, iov_base)),
+                          &entries[i].iov_base, sizeof(entries[i].iov_base))) return -EFAULT;
+    if (entries[i].iov_len > size_t(SSIZE_MAX)) return -EINVAL;
+  }
+  constexpr size_t max_rw_count = 0x7ffff000;
+  // Single-iov import_ubuf clips before access_ok; multi-iov import validates
+  // every raw payload range before clipping. Both follow metadata validation.
+  if (count == 1) entries[0].iov_len = std::min(entries[0].iov_len, max_rw_count);
+  for (const auto& entry : entries)
+    if (!iovec_range_ok(reinterpret_cast<uintptr_t>(entry.iov_base), entry.iov_len)) return -EFAULT;
+  total = 0;
+  for (auto& entry : entries) {
+    entry.iov_len = std::min(entry.iov_len, max_rw_count - total);
+    total += entry.iov_len;
+  }
+  if (total > 64 * 1024 * 1024)
+    throw std::runtime_error(std::string(op_name) + " staging exceeds 64MiB model limit");
+  return 0;
+}
+
+bool scatter_to_guest(pid_t pid, const std::vector<iovec>& entries,
+                      const char* data, size_t len) {
+  size_t copied = 0;
+  for (const auto& entry : entries) {
+    if (copied >= len) break;
+    if (!entry.iov_len) continue;
+    const size_t chunk = std::min(entry.iov_len, len - copied);
+    if (!guest_write_exact(pid, entry.iov_base, data + copied, chunk))
+      return false;
+    copied += chunk;
+  }
   return true;
 }
 }
@@ -148,6 +199,88 @@ long emu_pwrite64(int fd, const void* source, size_t count, int64_t offset) {
   return files().do_pwrite(fd,buffer.data(),count,offset);
 }
 
+long emu_readv(int fd, const iovec* guest, size_t raw_count) {
+  auto& manager = descriptors();
+  if (!manager.is_allocated(fd)) return -EBADF;
+  const auto type = manager.get_fd_type(fd);
+  if (type == FdType::EPOLL) return -EINVAL;
+  if ((type == FdType::FILE || type == FdType::STDIO || type == FdType::PIPE) &&
+      (manager.get_status_flags(fd) & O_ACCMODE) == O_WRONLY) return -EBADF;
+
+  const pid_t pid = ptmc_state.pids[ptmc_state.cursor];
+  std::vector<iovec> entries;
+  size_t total = 0;
+  const long import_err = import_guest_iovecs(pid, guest, raw_count, entries, total, "readv");
+  if (import_err) return import_err;
+
+  switch (type) {
+    case FdType::SOCKET: {
+      const auto* socket = network().get_socket(fd);
+      if (!socket) throw std::runtime_error("Socket descriptor has no payload");
+      std::string out;
+      if (socket->type == SOCK_STREAM) {
+        const ssize_t res = network().peek_tcp_bytes(fd, total, out);
+        if (res <= 0) return res;
+        if (!scatter_to_guest(pid, entries, out.data(), size_t(res))) return -EFAULT;
+        network().consume_tcp_bytes(fd, size_t(res));
+        return res;
+      }
+      const ssize_t res = network().peek_udp_bytes(fd, total, out);
+      if (res < 0) return res;
+      if (socket->shut_rd) return 0;
+      if (res > 0 && !scatter_to_guest(pid, entries, out.data(), size_t(res))) return -EFAULT;
+      network().consume_udp_front(fd);
+      return res;
+    }
+    case FdType::PIPE: {
+      auto& fs = files();
+      auto it = fs.pipe_fds_.find(fd);
+      if (it == fs.pipe_fds_.end() || it->second < 0) return -EBADF;
+      auto pipe_it = fs.pipes_.find(it->second);
+      if (pipe_it == fs.pipes_.end()) return -EBADF;
+      auto& pipe = pipe_it->second;
+      if (total == 0) return 0;
+      if (pipe.buffer.empty()) return pipe.write_closed ? 0 : -EAGAIN;
+      const size_t to_read = std::min(total, pipe.buffer.size());
+      std::vector<char> out(pipe.buffer.begin(), pipe.buffer.begin() + to_read);
+      if (!scatter_to_guest(pid, entries, out.data(), to_read)) return -EFAULT;
+      pipe.buffer.erase(pipe.buffer.begin(), pipe.buffer.begin() + to_read);
+      return static_cast<long>(to_read);
+    }
+    case FdType::EVENTFD: {
+      if (total < 8) return -EINVAL;
+      const auto* event = files().get_eventfd(fd);
+      if (!event) throw std::runtime_error("Eventfd descriptor has no counter payload");
+      if (event->counter == 0) return -EAGAIN;
+      uint64_t value = event->semaphore ? 1 : event->counter;
+      if (!scatter_to_guest(pid, entries, reinterpret_cast<const char*>(&value), sizeof(value)))
+        return -EFAULT;
+      uint64_t committed = 0;
+      return files().do_eventfd_read(fd, &committed);
+    }
+    case FdType::FILE:
+    case FdType::STDIO: {
+      require_file(fd);
+      auto& description = files().open_files.at(fd);
+      const auto& node = files().filesystem.at(description.path);
+      if (S_ISDIR(node.metadata.st_mode)) return -EISDIR;
+      if (total == 0) return 0;
+      const auto offset = description.offset;
+      if (offset < 0) throw std::runtime_error("Negative virtual file offset");
+      const size_t available = size_t(offset) >= node.content.size()
+                                   ? 0 : node.content.size() - size_t(offset);
+      const size_t to_read = std::min(total, available);
+      if (to_read == 0) return 0;
+      if (!scatter_to_guest(pid, entries, node.content.data() + offset, to_read))
+        return -EFAULT;
+      description.offset = offset + static_cast<off_t>(to_read);
+      return static_cast<long>(to_read);
+    }
+    default:
+      throw std::runtime_error("Unsupported virtual descriptor kind");
+  }
+}
+
 long emu_writev(int fd, const iovec* guest, size_t raw_count) {
   auto& manager=descriptors();
   if (!manager.is_allocated(fd)) return -EBADF;
@@ -159,43 +292,17 @@ long emu_writev(int fd, const iovec* guest, size_t raw_count) {
   if ((type==FdType::FILE || type==FdType::STDIO || type==FdType::PIPE) &&
       (manager.get_status_flags(fd)&O_ACCMODE)==O_RDONLY) return -EBADF;
 
-  const uint32_t count=static_cast<uint32_t>(raw_count);
-  if (count>1024) return -EINVAL;
-  const auto metadata=reinterpret_cast<uintptr_t>(guest);
-  // The kernel preflights the complete metadata span before importing item 0.
-  // A zero count must not inspect the metadata pointer at all.
-  if (count && !writev_range_ok(metadata,count*sizeof(iovec))) return -EFAULT;
   const pid_t pid=ptmc_state.pids[ptmc_state.cursor];
-  std::vector<iovec> entries(count);
-  // Linux imports all metadata before checking any payload address. Within
-  // each item it reads len then base before rejecting a negative length,
-  // without consulting the next item after that rejection.
-  for (size_t i=0;i<count;++i) {
-    const auto item=metadata+i*sizeof(iovec);
-    if (!guest_read_exact(pid,reinterpret_cast<const void*>(item+offsetof(iovec,iov_len)),
-                          &entries[i].iov_len,sizeof(entries[i].iov_len))) return -EFAULT;
-    if (!guest_read_exact(pid,reinterpret_cast<const void*>(item+offsetof(iovec,iov_base)),
-                          &entries[i].iov_base,sizeof(entries[i].iov_base))) return -EFAULT;
-    if (entries[i].iov_len>size_t(SSIZE_MAX)) return -EINVAL;
-  }
-  constexpr size_t max_rw_count=0x7ffff000;
-  // Single-iov import_ubuf clips before access_ok; multi-iov import validates
-  // every raw payload range before clipping. Both follow metadata validation.
-  if (count==1) entries[0].iov_len=std::min(entries[0].iov_len,max_rw_count);
-  for (const auto& entry:entries)
-    if (!writev_range_ok(reinterpret_cast<uintptr_t>(entry.iov_base),entry.iov_len)) return -EFAULT;
+  std::vector<iovec> entries;
   size_t total=0;
-  for (auto& entry:entries) {
-    entry.iov_len=std::min(entry.iov_len,max_rw_count-total);
-    total+=entry.iov_len;
-  }
-  if (total>64*1024*1024)
-    throw std::runtime_error("writev staging exceeds 64MiB model limit");
+  const long import_err=import_guest_iovecs(pid,guest,raw_count,entries,total,"writev");
+  if (import_err) return import_err;
   if (type==FdType::SOCKET) {
     const auto* socket=network().get_socket(fd);
     if (!socket) throw std::runtime_error("Socket descriptor has no payload");
     if (socket->domain!=AF_INET || socket->type!=SOCK_STREAM || !socket->connected)
       throw std::runtime_error("Unsupported writev socket; requires connected modeled TCP");
+    if (socket->shut_wr) return -EPIPE;
   } else if (type==FdType::FILE || type==FdType::STDIO) {
     if (total) files().require_unmapped_file(files().open_files.at(fd).path);
   } else {
@@ -227,31 +334,11 @@ long emu_pwritev(int fd, const iovec* guest, size_t raw_count, int64_t offset) {
   if (!manager.is_allocated(fd)) return -EBADF;
   if (manager.get_fd_type(fd)!=FdType::FILE) return -ESPIPE;
   if (offset<0) return -EINVAL;
-  const uint32_t count=static_cast<uint32_t>(raw_count);
-  if (count>1024) return -EINVAL;
-  const auto metadata=reinterpret_cast<uintptr_t>(guest);
-  if (count && !writev_range_ok(metadata,count*sizeof(iovec))) return -EFAULT;
   const pid_t pid=ptmc_state.pids[ptmc_state.cursor];
-  std::vector<iovec> entries(count);
-  for (size_t i=0;i<count;++i) {
-    const auto item=metadata+i*sizeof(iovec);
-    if (!guest_read_exact(pid,reinterpret_cast<const void*>(item+offsetof(iovec,iov_len)),
-                          &entries[i].iov_len,sizeof(entries[i].iov_len))) return -EFAULT;
-    if (!guest_read_exact(pid,reinterpret_cast<const void*>(item+offsetof(iovec,iov_base)),
-                          &entries[i].iov_base,sizeof(entries[i].iov_base))) return -EFAULT;
-    if (entries[i].iov_len>size_t(SSIZE_MAX)) return -EINVAL;
-  }
-  constexpr size_t max_rw_count=0x7ffff000;
-  if (count==1) entries[0].iov_len=std::min(entries[0].iov_len,max_rw_count);
-  for (const auto& entry:entries)
-    if (!writev_range_ok(reinterpret_cast<uintptr_t>(entry.iov_base),entry.iov_len)) return -EFAULT;
+  std::vector<iovec> entries;
   size_t total=0;
-  for (auto& entry:entries) {
-    entry.iov_len=std::min(entry.iov_len,max_rw_count-total);
-    total+=entry.iov_len;
-  }
-  if (total>64*1024*1024)
-    throw std::runtime_error("pwritev staging exceeds 64MiB model limit");
+  const long import_err=import_guest_iovecs(pid,guest,raw_count,entries,total,"pwritev");
+  if (import_err) return import_err;
   if (total) files().require_unmapped_file(files().open_files.at(fd).path);
   std::string payload(total,'\0');
   size_t copied=0;

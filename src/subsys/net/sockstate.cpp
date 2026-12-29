@@ -498,6 +498,11 @@ ssize_t SockState::do_send(int fd, const void *buf, size_t len, int flags)
     return -ENOTCONN;
   }
 
+  if (sock->shut_wr)
+  {
+    return -EPIPE;
+  }
+
   if (len == 0) return 0;
   std::string data(len, '\0');
   if (!guest_read_exact(ptmc_state.pids[ptmc_state.cursor], buf, data.data(), len))
@@ -510,6 +515,7 @@ ssize_t SockState::do_send_buffer(int fd, const std::string &data)
 {
   const Socket *sock = get_socket(fd);
   if (!sock) throw std::runtime_error("TCP payload route has no validated socket");
+  if (sock->shut_wr) return -EPIPE;
   const size_t len = data.size();
 
   // Compute our address key to look up in peer's established_connections
@@ -548,7 +554,8 @@ ssize_t SockState::do_send_buffer(int fd, const std::string &data)
         auto conn_it = remote_state.tcp_connections_.find(kv.first);
         if (conn_it != remote_state.tcp_connections_.end())
         {
-          if (!data.empty()) conn_it->second.recv_buffer.push_back(data);
+          if (!data.empty() && !remote_sock.shut_rd)
+            conn_it->second.recv_buffer.push_back(data);
           LOG_TRACE("send(fd=%d, len=%zu) -> peer fd=%d in process %d", fd, len,
                     kv.first, pid);
           return len;
@@ -604,6 +611,7 @@ ssize_t SockState::do_recv(int fd, void *buf, size_t len, int flags)
     return -ECONNRESET;
   }
 
+  if (sock->shut_rd) return 0;
   if (len == 0) return 0;
   TcpConnection &conn = it->second;
   if (conn.recv_buffer.empty())
@@ -640,6 +648,90 @@ ssize_t SockState::do_recv(int fd, void *buf, size_t len, int flags)
   return to_copy;
 }
 
+ssize_t SockState::peek_tcp_bytes(int fd, size_t max_len, std::string &out) const
+{
+  out.clear();
+  const Socket *sock = get_socket(fd);
+  if (!sock)
+    return invalid_socket_error(fd);
+  if (!sock->connected)
+    return -ENOTCONN;
+  auto it = tcp_connections_.find(fd);
+  if (it == tcp_connections_.end())
+    return -ECONNRESET;
+  if (sock->shut_rd)
+    return 0;
+  if (max_len == 0)
+    return 0;
+  const TcpConnection &conn = it->second;
+  if (conn.recv_buffer.empty())
+    return -EAGAIN;
+  if (conn.recv_buffer.front().empty())
+    return 0;
+  for (const auto &chunk : conn.recv_buffer)
+  {
+    if (chunk.empty())
+      break;
+    const size_t remaining = max_len - out.size();
+    if (remaining == 0)
+      break;
+    const size_t take = std::min(remaining, chunk.size());
+    out.append(chunk.data(), take);
+  }
+  return static_cast<ssize_t>(out.size());
+}
+
+void SockState::consume_tcp_bytes(int fd, size_t count)
+{
+  if (count == 0)
+    return;
+  auto it = tcp_connections_.find(fd);
+  if (it == tcp_connections_.end())
+    return;
+  auto &queue = it->second.recv_buffer;
+  size_t remaining = count;
+  while (remaining > 0 && !queue.empty() && !queue.front().empty())
+  {
+    std::string &front = queue.front();
+    if (remaining < front.size())
+    {
+      front = front.substr(remaining);
+      remaining = 0;
+    }
+    else
+    {
+      remaining -= front.size();
+      queue.pop_front();
+    }
+  }
+}
+
+ssize_t SockState::peek_udp_bytes(int fd, size_t max_len, std::string &out) const
+{
+  out.clear();
+  const Socket *sock = get_socket(fd);
+  if (!sock)
+    return invalid_socket_error(fd);
+  if (sock->type != SOCK_DGRAM)
+    return -EOPNOTSUPP;
+  if (sock->shut_rd)
+    return 0;
+  auto it = udp_recv_buffers_.find(fd);
+  if (it == udp_recv_buffers_.end() || it->second.empty())
+    return -EAGAIN;
+  const UdpDatagram &dg = it->second.front();
+  const size_t take = std::min(max_len, dg.content.size());
+  out.assign(dg.content.data(), take);
+  return static_cast<ssize_t>(take);
+}
+
+void SockState::consume_udp_front(int fd)
+{
+  auto it = udp_recv_buffers_.find(fd);
+  if (it != udp_recv_buffers_.end() && !it->second.empty())
+    it->second.pop_front();
+}
+
 /* ==============================================================================
  * SockState Public API - Data Transfer (UDP)
  * ==============================================================================
@@ -670,6 +762,11 @@ ssize_t SockState::do_sendto(int fd, const void *buf, size_t len, int flags,
   if (sock->type != SOCK_DGRAM)
   {
     return -EOPNOTSUPP;
+  }
+
+  if (sock->shut_wr)
+  {
+    return -EPIPE;
   }
 
   /* Get destination info */
@@ -775,6 +872,11 @@ ssize_t SockState::do_recvfrom_with_choice(int fd, void *buf, size_t len,
     return -EOPNOTSUPP;
   }
 
+  if (sock->shut_rd)
+  {
+    return 0;
+  }
+
   auto it = udp_recv_buffers_.find(fd);
   if (it == udp_recv_buffers_.end() || it->second.empty())
   {
@@ -844,7 +946,7 @@ ssize_t SockState::do_recvfrom_with_choice(int fd, void *buf, size_t len,
 int SockState::get_recvfrom_choices(int fd) const
 {
   const Socket *sock = get_socket(fd);
-  if (!sock || sock->type != SOCK_DGRAM)
+  if (!sock || sock->type != SOCK_DGRAM || sock->shut_rd)
     return 0;
 
   auto it = udp_recv_buffers_.find(fd);
@@ -863,6 +965,119 @@ int SockState::get_recvfrom_choices(int fd) const
  * ==============================================================================
  */
 
+void SockState::notify_peer_eof(const Socket &sock)
+{
+  uint32_t effective_local_addr = sock.local_addr.sin_addr.s_addr;
+  if (effective_local_addr == INADDR_ANY)
+  {
+    struct in_addr config_addr;
+    if (inet_pton(AF_INET, ptmc_state.addrs[ptmc_state.cursor].c_str(),
+                  &config_addr) == 1)
+    {
+      effective_local_addr = config_addr.s_addr;
+    }
+  }
+
+  uint64_t endpoint = (uint64_t(effective_local_addr) << 32) | sock.local_addr.sin_port;
+  for (int node = 0; node < NP; ++node) {
+    for (auto &[listener_fd, listener] : ptmc_state.sock_states[node].sockets_) {
+      (void)listener_fd;
+      if (!listener.listening) continue;
+      auto pending = listener.established_connections.find(endpoint);
+      if (pending != listener.established_connections.end() &&
+          pending->second.peer_addr.sin_addr.s_addr == sock.peer_addr.sin_addr.s_addr &&
+          pending->second.peer_addr.sin_port == sock.peer_addr.sin_port) {
+        auto &q = pending->second.recv_buffer;
+        if (q.empty() || !q.back().empty()) q.emplace_back();
+      }
+    }
+  }
+
+  for (int pid = 0; pid < NP; pid++)
+  {
+    SockState &remote_state = ptmc_state.sock_states[pid];
+    for (auto &kv : remote_state.sockets_)
+    {
+      Socket &remote_sock = kv.second;
+      if (!remote_sock.connected)
+        continue;
+      uint32_t effective_remote_addr = remote_sock.local_addr.sin_addr.s_addr;
+      if (effective_remote_addr == INADDR_ANY)
+      {
+        struct in_addr config_addr;
+        if (inet_pton(AF_INET, ptmc_state.addrs[pid].c_str(), &config_addr) == 1)
+        {
+          effective_remote_addr = config_addr.s_addr;
+        }
+      }
+      if (remote_sock.peer_addr.sin_addr.s_addr == effective_local_addr &&
+          remote_sock.peer_addr.sin_port == sock.local_addr.sin_port &&
+          effective_remote_addr == sock.peer_addr.sin_addr.s_addr &&
+          remote_sock.local_addr.sin_port == sock.peer_addr.sin_port)
+      {
+        auto conn_it = remote_state.tcp_connections_.find(kv.first);
+        if (conn_it != remote_state.tcp_connections_.end() && !remote_sock.shut_rd)
+        {
+          auto &q = conn_it->second.recv_buffer;
+          if (q.empty() || !q.back().empty())
+            q.push_back("");
+        }
+        return;
+      }
+    }
+  }
+}
+
+int SockState::do_shutdown(int fd, int how)
+{
+  Socket *sock = get_socket_mutable(fd);
+  if (!sock)
+  {
+    return invalid_socket_error(fd);
+  }
+  if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR)
+  {
+    return -EINVAL;
+  }
+  if (!sock->connected && !sock->listening)
+  {
+    return -ENOTCONN;
+  }
+
+  const bool do_rd = (how == SHUT_RD || how == SHUT_RDWR);
+  const bool do_wr = (how == SHUT_WR || how == SHUT_RDWR);
+
+  if (do_rd)
+  {
+    sock->shut_rd = true;
+    if (sock->type == SOCK_STREAM && sock->connected)
+    {
+      auto it = tcp_connections_.find(fd);
+      if (it != tcp_connections_.end())
+        it->second.recv_buffer.clear();
+    }
+    else if (sock->type == SOCK_DGRAM)
+    {
+      udp_recv_buffers_.erase(fd);
+    }
+  }
+
+  if (do_wr)
+  {
+    if (!sock->shut_wr)
+    {
+      sock->shut_wr = true;
+      if (sock->type == SOCK_STREAM && sock->connected)
+      {
+        notify_peer_eof(*sock);
+      }
+    }
+  }
+
+  LOG_TRACE("shutdown(fd=%d, how=%d) = 0", fd, how);
+  return 0;
+}
+
 int SockState::do_close(int fd)
 {
   auto it = sockets_.find(fd);
@@ -873,56 +1088,10 @@ int SockState::do_close(int fd)
 
   Socket &sock = it->second;
 
-  // For connected TCP sockets, notify peer
-  if (sock.connected && sock.type == SOCK_STREAM)
+  // For connected TCP sockets, notify peer if write side was not already shut down
+  if (sock.connected && sock.type == SOCK_STREAM && !sock.shut_wr)
   {
-    // Get effective local address: if 0.0.0.0, use config addr
-    uint32_t effective_local_addr = sock.local_addr.sin_addr.s_addr;
-    if (effective_local_addr == INADDR_ANY)
-    {
-      struct in_addr config_addr;
-      if (inet_pton(AF_INET, ptmc_state.addrs[ptmc_state.cursor].c_str(),
-                    &config_addr) == 1)
-      {
-        effective_local_addr = config_addr.s_addr;
-      }
-    }
-
-    uint64_t endpoint = (uint64_t(effective_local_addr) << 32) | sock.local_addr.sin_port;
-    for (int node = 0; node < NP; ++node) {
-      for (auto &[listener_fd, listener] : ptmc_state.sock_states[node].sockets_) {
-        if (!listener.listening) continue;
-        auto pending = listener.established_connections.find(endpoint);
-        if (pending != listener.established_connections.end() &&
-            pending->second.peer_addr.sin_addr.s_addr == sock.peer_addr.sin_addr.s_addr &&
-            pending->second.peer_addr.sin_port == sock.peer_addr.sin_port)
-          pending->second.recv_buffer.emplace_back();
-      }
-    }
-    // Find peer socket and add EPOLLIN event to wake up epoll_wait
-    for (int pid = 0; pid < NP; pid++)
-    {
-      SockState &remote_state = ptmc_state.sock_states[pid];
-      for (auto &kv : remote_state.sockets_)
-      {
-        Socket &remote_sock = kv.second;
-        if (remote_sock.connected &&
-            remote_sock.peer_addr.sin_addr.s_addr == effective_local_addr &&
-            remote_sock.peer_addr.sin_port == sock.local_addr.sin_port &&
-            remote_sock.local_addr.sin_addr.s_addr == sock.peer_addr.sin_addr.s_addr &&
-            remote_sock.local_addr.sin_port == sock.peer_addr.sin_port)
-        {
-          // Found peer, add EOF marker to recv_buffer and notify
-          auto conn_it = remote_state.tcp_connections_.find(kv.first);
-          if (conn_it != remote_state.tcp_connections_.end())
-          {
-            // Push empty string as EOF marker
-            conn_it->second.recv_buffer.push_back("");
-          }
-          break;
-        }
-      }
-    }
+    notify_peer_eof(sock);
   }
 
   udp_recv_buffers_.erase(fd);
@@ -995,7 +1164,8 @@ void Socket::serialize(Archive &ar)
   ar(fd, domain, type, protocol, bound, local_family, local_port,
      local_addr_val, connected, listening, peer_family, peer_port,
      peer_addr_val, backlog, pending_connections, established_connections,
-     reuse_address, no_delay, keep_alive, keep_idle, keep_interval, keep_count);
+     reuse_address, no_delay, keep_alive, keep_idle, keep_interval, keep_count,
+     shut_rd, shut_wr);
 
   local_addr.sin_family = local_family;
   local_addr.sin_port = local_port;
@@ -1272,16 +1442,21 @@ uint32_t SockState::ready_events(int fd, const FileSystemState& fs) const
   const Socket *socket = get_socket(fd);
   if (socket) {
     if (socket->type == SOCK_DGRAM) {
-      if (get_udp_buffer_size(fd)) ready |= EPOLLIN;
+      if (get_udp_buffer_size(fd) || socket->shut_rd) ready |= EPOLLIN;
+      if (socket->shut_rd) ready |= EPOLLRDHUP;
+      if (socket->shut_rd && socket->shut_wr) ready |= EPOLLHUP;
       ready |= EPOLLOUT;
     } else if (socket->listening) {
-      if (!socket->pending_connections.empty()) ready |= EPOLLIN;
+      if (!socket->pending_connections.empty() || socket->shut_rd) ready |= EPOLLIN;
+      if (socket->shut_rd) ready |= EPOLLHUP;
     } else if (socket->connected) {
       auto connection = tcp_connections_.find(fd);
       if (connection != tcp_connections_.end()) {
         const auto &queue = connection->second.recv_buffer;
-        if (!queue.empty()) ready |= EPOLLIN;
-        if (!queue.empty() && queue.back().empty()) ready |= EPOLLRDHUP;
+        const bool peer_eof = !queue.empty() && queue.back().empty();
+        if (!queue.empty() || socket->shut_rd) ready |= EPOLLIN;
+        if (peer_eof || socket->shut_rd) ready |= EPOLLRDHUP;
+        if ((peer_eof || socket->shut_rd) && socket->shut_wr) ready |= EPOLLHUP;
         ready |= EPOLLOUT;
       }
     }
@@ -1516,4 +1691,9 @@ int emu_accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags
   if (flags & SOCK_NONBLOCK) manager.do_fcntl(fd, F_SETFL, O_NONBLOCK);
   if (flags & SOCK_CLOEXEC) manager.do_fcntl(fd, F_SETFD, FD_CLOEXEC);
   return fd;
+}
+
+int emu_shutdown(int sockfd, int how)
+{
+  return ptmc_state.sock_states[ptmc_state.cursor].do_shutdown(sockfd, how);
 }

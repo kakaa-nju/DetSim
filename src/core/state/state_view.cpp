@@ -314,6 +314,7 @@ std::string StateView::inspect_json(size_t node) const {
   for (const auto& [fd,socket]:network.sockets()) {
     Json item={{"fd",fd},{"domain",socket.domain},{"type",socket.type},{"protocol",socket.protocol},
       {"bound",socket.bound},{"connected",socket.connected},{"listening",socket.listening},
+      {"shut_rd",socket.shut_rd},{"shut_wr",socket.shut_wr},
       {"local",endpoint(socket.local_addr)},{"peer",endpoint(socket.peer_addr)},{"backlog",socket.backlog},
       {"pending",Json::array()},{"options",{{"reuse_address",socket.reuse_address},{"no_delay",socket.no_delay},
         {"keep_alive",socket.keep_alive},{"keep_idle",socket.keep_idle},{"keep_interval",socket.keep_interval},{"keep_count",socket.keep_count}}}};

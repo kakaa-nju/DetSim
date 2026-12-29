@@ -1183,6 +1183,42 @@ int FileSystemState::do_rmdir(int dirfd, const std::string& input)
   return 0;
 }
 
+int FileSystemState::do_fchmodat(int dirfd, const std::string& input, mode_t mode)
+{
+  if (input.empty()) return -ENOENT;
+  std::string resolved;
+  const int error = resolve_path_checked(dirfd, input, resolved, /*follow_final=*/true);
+  if (error) return error;
+  auto it = filesystem.find(resolved);
+  if (it == filesystem.end()) return -ENOENT;
+  it->second.metadata.st_mode =
+      (it->second.metadata.st_mode & S_IFMT) | (mode & 07777);
+#ifdef FSSTATE_DETAILED_METADATA
+  it->second.metadata.st_ctime = modeled_fs_time().tv_sec;
+#endif
+  return 0;
+}
+
+int FileSystemState::do_fchmod(int fd, mode_t mode)
+{
+  if (!fd_manager_ || !fd_manager_->is_allocated(fd)) return -EBADF;
+  const FdType type = fd_manager_->get_fd_type(fd);
+  if (type == FdType::FILE || type == FdType::STDIO) {
+    const auto opened = open_files.find(fd);
+    if (opened == open_files.end()) return -EBADF;
+    auto node = filesystem.find(opened->second.path);
+    if (node == filesystem.end())
+      throw std::runtime_error("Open descriptor has no captured payload");
+    node->second.metadata.st_mode =
+        (node->second.metadata.st_mode & S_IFMT) | (mode & 07777);
+#ifdef FSSTATE_DETAILED_METADATA
+    node->second.metadata.st_ctime = modeled_fs_time().tv_sec;
+#endif
+    return 0;
+  }
+  return 0;
+}
+
 int FileSystemState::do_memfd_create(const std::string& name, unsigned int flags)
 {
   (void)name; // The name is diagnostic only; the inode stays unnameable.
@@ -1544,6 +1580,19 @@ long emu_vfs_rmdir(int dirfd, const char* pointer)
   const long copied = read_guest_string(pointer, path);
   if (copied) return copied;
   return ptmc_state.fs_states[ptmc_state.cursor].do_rmdir(dirfd, path);
+}
+
+long emu_vfs_fchmodat(int dirfd, const char* pointer, mode_t mode)
+{
+  std::string path;
+  const long copied = read_guest_string(pointer, path);
+  if (copied) return copied;
+  return ptmc_state.fs_states[ptmc_state.cursor].do_fchmodat(dirfd, path, mode);
+}
+
+long emu_vfs_fchmod(int fd, mode_t mode)
+{
+  return ptmc_state.fs_states[ptmc_state.cursor].do_fchmod(fd, mode);
 }
 
 long emu_memfd_create(const char* pointer, unsigned int flags)

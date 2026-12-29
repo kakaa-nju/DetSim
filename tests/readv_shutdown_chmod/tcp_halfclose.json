@@ -1,0 +1,12 @@
+{
+  "Loglevel": 0,
+  "Nodes": 2,
+  "Tracee": [["./tcp_halfclose", "server"], ["./tcp_halfclose", "client"]],
+  "Addr": ["192.168.0.1", "192.168.0.2"],
+  "WorkingDir": "/",
+  "Checkpoint": ["readv", "writev", "shutdown", "poll", "accept", "connect"],
+  "RuntimeProfile": {
+    "fixed_layout": true,
+    "startup_syscall": 11
+  }
+}

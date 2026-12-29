@@ -46,7 +46,7 @@ say() { printf '%s\n' "$*"; }
 fail() { say "FAIL: $*" >&2; failed=$((failed + 1)); }
 
 # ---------------------------------------------------------------- dedicated --
-DEDICATED="snapshot_repro symbol_relocation userstate fs_choice sys_choice fault_budget_caller por_reduction guided_search mt_canonical crash_restart"
+DEDICATED="snapshot_repro symbol_relocation userstate fs_choice sys_choice fault_budget_caller por_reduction guided_search mt_canonical crash_restart readv_shutdown_chmod"
 
 # ------------------------------------------------------------------- helpers --
 json_nodes() {
@@ -132,7 +132,7 @@ generic_json=()
 for f in "$root"/tests/*/*.json; do
     [ -f "$f" ] || continue
     case "$(basename "$(dirname "$f")")" in
-        snapshot_repro|symbol_relocation|userstate|fault_budget_caller|por_reduction|guided_search|mt_canonical|crash_restart) continue ;;
+        snapshot_repro|symbol_relocation|userstate|fault_budget_caller|por_reduction|guided_search|mt_canonical|crash_restart|readv_shutdown_chmod) continue ;;
     esac
     case "$f" in *_violation.json) continue ;; esac
     generic_json+=("$f")
