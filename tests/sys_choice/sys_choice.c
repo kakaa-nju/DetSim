@@ -17,6 +17,7 @@ long g_rlimit_ret = -1000, g_rlimit_cur = -1000, g_rlimit_max = -1000;
 long g_time_ret = -1000, g_time_val = -1000, g_umask_old = -1000;
 long g_socket_ret = -1000, g_socket_errno = -1000;
 long g_connect_ret = -1000, g_connect_errno = -1000;
+long g_clk1_ms = -1000, g_clk2_ms = -1000, g_gtod_ms = -1000;
 
 int main(void)
 {
@@ -49,6 +50,15 @@ int main(void)
   errno = 0;
   g_connect_ret = connect(s, (struct sockaddr *)&address, sizeof(address));
   g_connect_errno = errno;
+
+  struct timespec ts1 = {0, 0}, ts2 = {0, 0};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts1) == 0)
+    g_clk1_ms = (long)ts1.tv_sec * 1000L + ts1.tv_nsec / 1000000L;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts2) == 0)
+    g_clk2_ms = (long)ts2.tv_sec * 1000L + ts2.tv_nsec / 1000000L;
+  struct timeval tv = {0, 0};
+  if (gettimeofday(&tv, NULL) == 0)
+    g_gtod_ms = (long)tv.tv_sec * 1000L + tv.tv_usec / 1000L;
 
   for (;;)
     usleep(1000000);

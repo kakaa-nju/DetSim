@@ -5,6 +5,7 @@
 #include "user_plugin.h"
 #include <cerrno>
 #include <sys/syscall.h>
+#include <time.h>
 
 int choose_many[450] = {};
 std::vector<std::string> choose_caller_names[450];
@@ -119,6 +120,11 @@ bool emu_syscall_uses_generic_choice(int nr)
          nr != SYS_gettimeofday && nr != SYS_recvfrom;
 }
 
+static bool timeval_gt(const timeval &a, const timeval &b)
+{
+  return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_usec > b.tv_usec);
+}
+
 std::optional<long> emu_choose_result(pid_t pid, const syscall_info &info)
 {
   if (ptmc_state.n_choose <= 0 || info.nr < 0 || info.nr >= 450)
@@ -136,6 +142,32 @@ std::optional<long> emu_choose_result(pid_t pid, const syscall_info &info)
   if (!out)
     return std::nullopt;
   const long result = emu_apply_choose_out(static_cast<int>(pid), info, *out);
+  if (node >= 0 && node < NP)
+  {
+    if (info.nr == SYS_clock_gettime && result == 0 && out->args[1] &&
+        out->len[1] >= static_cast<int>(sizeof(struct timespec)))
+    {
+      const int clk = static_cast<int>(info.args[0]);
+      if (clk == CLOCK_REALTIME || clk == CLOCK_MONOTONIC ||
+          clk == CLOCK_MONOTONIC_RAW || clk == CLOCK_MONOTONIC_COARSE ||
+          clk == CLOCK_REALTIME_COARSE || clk == CLOCK_BOOTTIME)
+      {
+        const auto *ts = static_cast<const struct timespec *>(out->args[1]);
+        if (ts->tv_sec >= 0 && ts->tv_nsec >= 0 && ts->tv_nsec < 1000000000L)
+        {
+          const timeval chosen{ts->tv_sec, ts->tv_nsec / 1000};
+          if (timeval_gt(chosen, ptmc_state.time[node]))
+            ptmc_state.time[node] = chosen;
+        }
+      }
+    }
+    else if (info.nr == SYS_time && result > 0)
+    {
+      const timeval chosen{static_cast<time_t>(result), 0};
+      if (timeval_gt(chosen, ptmc_state.time[node]))
+        ptmc_state.time[node] = chosen;
+    }
+  }
   delete out;
   return result;
 }
@@ -160,16 +192,18 @@ long emu_apply_choose_out(int pid, const syscall_info &info, const choose_out &o
 static constexpr int64_t kDefaultTimeStepUs = 100;
 
 /* Copy a candidate clock value to the guest; a rejected guest pointer must not
- * consume the virtual clock. */
+ * consume the virtual clock, and updates are strictly monotonic. */
 static int emu_gettimeofday_write(int node, timeval result, struct timeval *tv,
-                                  struct timezone *tz)
+                                  struct timezone *tz,
+                                  bool allow_clock_update = true)
 {
   if (tv && !guest_write_exact(ptmc_state.pids[node], tv, &result, sizeof(result)))
     return -EFAULT;
   const struct timezone zero{};
   if (tz && !guest_write_exact(ptmc_state.pids[node], tz, &zero, sizeof(zero)))
     return -EFAULT;
-  ptmc_state.time[node] = result;
+  if (allow_clock_update && timeval_gt(result, ptmc_state.time[node]))
+    ptmc_state.time[node] = result;
   return 0;
 }
 
@@ -205,7 +239,8 @@ int emu_gettimeofday(struct timeval *tv, struct timezone *tz)
         result = advance_clock(current, kDefaultTimeStepUs * ptmc_state.choose);
       const int rval = out->rval;
       delete out;
-      return emu_gettimeofday_write(node, result, tv, tz) ?: rval;
+      const int write_rc = emu_gettimeofday_write(node, result, tv, tz, rval == 0);
+      return write_rc ? write_rc : rval;
     }
     /* A null outcome keeps the default branch below. */
   }

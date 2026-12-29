@@ -94,4 +94,28 @@ choose_out *choose_connect(int pid, int choice, const choose_in &in)
   return choice == 1 ? make_errno(ENETUNREACH) : nullptr;
 }
 
+choose_out *choose_clock_gettime(int pid, int choice, const choose_in &in)
+{
+  (void)pid;
+  if (choice != 1)
+    return nullptr;
+  // Advance once from the initial clock origin (1.000s) by +500ms; subsequent
+  // calls return nullptr so the test verifies the default clock stays at 1.500s.
+  if (in.gettimeofday_now.tv_sec != 1 || in.gettimeofday_now.tv_usec != 0)
+    return nullptr;
+  struct timespec *value = static_cast<struct timespec *>(std::malloc(sizeof(*value)));
+  value->tv_sec = in.gettimeofday_now.tv_sec;
+  value->tv_nsec = in.gettimeofday_now.tv_usec * 1000L + 500000000L;
+  if (value->tv_nsec >= 1000000000L)
+  {
+    value->tv_sec += 1;
+    value->tv_nsec -= 1000000000L;
+  }
+  choose_out *out = new choose_out();
+  out->args[1] = value;
+  out->len[1] = static_cast<int>(sizeof(*value));
+  out->rval = 0;
+  return out;
+}
+
 } // extern "C"

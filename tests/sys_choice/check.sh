@@ -37,10 +37,10 @@ EOF
 write_batch() { # $1 = choice
     {
         echo "sw 0"
-        for _ in $(seq 1 20); do echo "si $1"; done
+        for _ in $(seq 1 25); do echo "si $1"; done
         for name in g_uname_ret g_sysname_c g_rlimit_ret g_rlimit_cur g_rlimit_max \
                     g_time_ret g_time_val g_umask_old g_socket_ret g_socket_errno \
-                    g_connect_ret g_connect_errno; do
+                    g_connect_ret g_connect_errno g_clk1_ms g_clk2_ms g_gtod_ms; do
             echo "p $name"
         done
         echo "q"
@@ -84,6 +84,10 @@ run_case "EMFILE on socket" socket 1 \
     g_socket_ret=-1 g_socket_errno=24 g_connect_ret=-1 g_connect_errno=9
 run_case "ENETUNREACH on connect" connect 1 \
     g_socket_ret=3 g_connect_ret=-1 g_connect_errno=101
+run_case "default clock_gettime and gettimeofday" clock_gettime 0 \
+    g_clk1_ms=1000 g_clk2_ms=1000 g_gtod_ms=1000
+run_case "monotonic clock_gettime advance persists" clock_gettime 1 \
+    g_clk1_ms=1500 g_clk2_ms=1500 g_gtod_ms=1500
 
 echo
 echo "PASS: system-info and socket choose points replace results and output buffers"
