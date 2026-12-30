@@ -1,11 +1,6 @@
 Subject: BGP: Ignore ADD-PATH capability on unknown send/receive value
 
 Affected version: BIRD 2.20.0+ (master commit 7372d1f27c4d)
-Introduced-In: d15b0b0a1b (2016-12-07)
-Channel assessment (SECURITY.md / doc/nonbugs.md):
-  Not listed in doc/nonbugs.md. Does not grant a BGP peer privileges beyond
-  what a configured peer already has (a peer can already advertise valid
-  ADD-PATH values 1..3), so reporting via bird-users@network.cz.
 
 Summary
 -------
@@ -40,8 +35,8 @@ Because bgp_conn_enter_established_state() (proto/bgp/bgp.c:1334-1335) tests
 bitmasks `(rem->add_path & BGP_ADD_PATH_RX)` and
 `(rem->add_path & BGP_ADD_PATH_TX)`, any unknown value with bit 0 or bit 1
 set silently enables ADD-PATH RX/TX on the session even though BIRD logged
-that it ignored the capability, violating RFC 7911 Section 4 and causing
-NLRI framing mismatches.
+that it ignored the capability, contradicting the warning message and
+RFC 7911 Section 4 (which states unknown values SHOULD be ignored).
 
 Reproducer (no external dependencies)
 -------------------------------------
@@ -121,7 +116,6 @@ Suggested commit message (per doc/style.md):
   Skip applying the capability when validation fails.
 
   Target: patch
-  Introduced-In: d15b0b0a1b
 
 Diff (rooted on master 7372d1f27c4d):
 
@@ -129,23 +123,12 @@ diff --git a/proto/bgp/packets.c b/proto/bgp/packets.c
 index 111111111..222222222 100644
 --- a/proto/bgp/packets.c
 +++ b/proto/bgp/packets.c
-@@ -612,15 +612,19 @@ bgp_read_capabilities(struct bgp_conn *conn, byte *pos, int len)
-       if (cl % 4)
- 	goto err;
- 
-+      int invalid = 0;
-       for (i = 0; i < cl; i += 4)
-       {
- 	byte val = pos[2+i+3];
- 	if (!val || (val > BGP_ADD_PATH_FULL))
- 	{
- 	  log(L_WARN "%s: Got ADD-PATH capability with unknown value %u, ignoring",
- 	      p->p.name, val);
-+	  invalid = 1;
+@@ -622,6 +622,9 @@ bgp_read_capabilities(struct bgp_conn *conn, byte *pos, int len)
  	  break;
  	}
        }
-+      if (invalid)
++
++      if (i < cl)
 +	break;
  
        for (i = 0; i < cl; i += 4)

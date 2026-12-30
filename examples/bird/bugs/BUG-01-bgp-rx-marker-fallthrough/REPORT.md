@@ -1,11 +1,6 @@
 Subject: BGP: Stop processing packet after invalid marker error
 
 Affected version: BIRD 2.20.0+ (master commit 7372d1f27c4d)
-Introduced-In: 3fdbafb6f4 (2000-03-30)
-Channel assessment (SECURITY.md / doc/nonbugs.md):
-  Not listed in doc/nonbugs.md. Does not grant a BGP peer privileges beyond
-  what a configured peer already has (a peer can already send a valid Cease
-  NOTIFICATION with a valid marker), so reporting via bird-users@network.cz.
 
 Summary
 -------
@@ -17,20 +12,17 @@ executes `break;`.
 
 Because `break;` is inside the inner `for (i = 0; i < 16; i++)` loop, it
 only exits the marker check loop rather than the enclosing `while` loop.
-Execution falls through to the message length check and bgp_rx_packet() on
-the corrupted frame after the connection has already entered BS_CLOSE:
+Although subsequent bgp_error() calls return early because conn->state is
+already BS_CLOSE, execution still falls through to bgp_rx_packet() on the
+corrupted frame:
 
-1. If the corrupted frame has length >= 21 and type == 3 (PKT_NOTIFICATION),
+1. rx_messages / rx_bytes counters and MRT message dumps are still triggered
+   for the unsynchronized frame.
+2. If the corrupted frame has length >= 21 and type == 3 (PKT_NOTIFICATION),
    bgp_rx_notification() does not check conn->state and parses the frame as
-   a valid NOTIFICATION. With `disable after cease yes`, an unsynchronized
-   frame carrying Cease/Administrative Shutdown (6, 2) permanently disables
-   the BGP protocol (`p->p.disabled = 1`).
-2. If the length is out of range, bgp_error(conn, 1, 2, ...) runs a second
-   time and overwrites the scheduled NOTIFICATION (1, 1) with (1, 2).
-3. If the length is valid and type is OPEN, UPDATE, KEEPALIVE, or
-   ROUTE_REFRESH, the handler sees conn->state == BS_CLOSE and calls
-   bgp_error(conn, 5, fsm_err_subcode[BS_CLOSE], NULL, 0), overwriting
-   NOTIFICATION (1, 1) with (5, 0).
+   a real NOTIFICATION. With `disable after cease yes`, an unsynchronized
+   frame carrying Cease/Administrative Shutdown (6, 2) disables the BGP
+   protocol (`p->p.disabled = 1`).
 
 Reproducer (no external dependencies)
 -------------------------------------

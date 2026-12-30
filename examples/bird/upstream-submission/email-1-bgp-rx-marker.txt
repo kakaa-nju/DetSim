@@ -3,9 +3,12 @@ Subject: [PATCH] BGP: Stop processing packet after invalid marker error
 
 Hi BIRD maintainers,
 
-While reviewing BGP packet framing in proto/bgp/packets.c (master
-7372d1f27c4d, BIRD 2.20.0+), I noticed a control-flow bug in bgp_rx()
-(introduced in 3fdbafb6f4):
+In bgp_rx() (proto/bgp/packets.c:4048-4064, master 7372d1f27c4d), when a
+received BGP frame fails the 16-byte marker check (any byte != 0xff),
+bgp_error(conn, 1, 1, NULL, 0) sets conn->state = BS_CLOSE and schedules
+NOTIFICATION (1, 1) "Connection Not Synchronized" (RFC 4271 Section 6.1),
+but the following `break;` only exits the inner `for (i = 0; i < 16; i++)`
+loop rather than the enclosing `while` loop:
 
   while (end >= pkt_start + BGP_HEADER_LENGTH)
     {
@@ -23,24 +26,14 @@ While reviewing BGP packet framing in proto/bgp/packets.c (master
       pkt_start += len;
     }
 
-When a received BGP frame fails the 16-byte marker check (any byte != 0xff),
-bgp_error(conn, 1, 1, NULL, 0) sets conn->state = BS_CLOSE and schedules
-NOTIFICATION (1, 1) "Connection Not Synchronized" (RFC 4271 Section 6.1),
-but `break;` only exits the inner `for (i = 0; i < 16; i++)` loop.
-
-Execution falls straight through to the length check and bgp_rx_packet() on
-the corrupted frame:
-- If length >= 21 and type == 3 (PKT_NOTIFICATION, e.g. Cease 6.2),
-  bgp_rx_notification() does not check conn->state and parses the corrupted
-  frame as a real NOTIFICATION. With `disable after cease yes`, this
-  permanently disables the BGP protocol (`Disabled after Cease notification`).
-- If length is invalid or type is OPEN/UPDATE/KEEPALIVE/ROUTE_REFRESH,
-  bgp_error() is called a second time and overwrites NOTIFICATION (1, 1)
-  with (1, 2) or (5, 0).
-
-(Security assessment per SECURITY.md: not listed in doc/nonbugs.md and does
-not grant privileges beyond a configured BGP peer, so reporting here on
-bird-users@network.cz.)
+Although subsequent bgp_error() calls return early because conn->state is
+already BS_CLOSE, execution still falls through to bgp_rx_packet() on the
+corrupted frame:
+- rx_messages / rx_bytes counters and MRT message dumps are still triggered
+  for the unsynchronized frame;
+- if len >= 21 and type == 3 (PKT_NOTIFICATION), bgp_rx_notification() does
+  not check conn->state, so it logs and stores the corrupted NOTIFICATION
+  and (with `disable after cease yes`) disables the protocol.
 
 Reproducer (BIRD 2.20.0+ master 7372d1f27c4d, Python 3 stdlib only):
 
@@ -90,7 +83,7 @@ Patch is attached (0001-BGP-Stop-processing-packet-after-invalid-marker-erro.pat
 and also available at:
   Repository: https://github.com/kakaa-nju/bird
   Branch:     fix/bgp-rx-marker-break
-  Commit:     86b6bc0cf
+  Commit:     f57b3864d
 
 Best regards,
 JingboZhai

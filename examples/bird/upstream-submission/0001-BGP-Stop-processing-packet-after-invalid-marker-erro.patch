@@ -1,4 +1,4 @@
-From 86b6bc0cf51aa1f6953125769102ef30faf0894c Mon Sep 17 00:00:00 2001
+From f57b3864d2d4321900a402f29a0193bc7017f7fe Mon Sep 17 00:00:00 2001
 From: JingboZhai <jingbozhai@smail.nju.edu.cn>
 Date: Wed, 30 Dec 2026 19:22:38 +0800
 Subject: [PATCH] BGP: Stop processing packet after invalid marker error
@@ -9,7 +9,6 @@ length validation and packet dispatch on the already closing connection.
 Return immediately after reporting the synchronization error.
 
 Target: patch
-Introduced-In: 3fdbafb6f4
 Signed-off-by: JingboZhai <jingbozhai@smail.nju.edu.cn>
 ---
  proto/bgp/packets.c | 2 +-
