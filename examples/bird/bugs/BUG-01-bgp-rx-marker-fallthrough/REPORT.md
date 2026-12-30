@@ -20,6 +20,14 @@ parses the frame as a real NOTIFICATION. With `disable after cease yes`,
 an unsynchronized frame carrying Cease/Administrative Shutdown (6, 2)
 disables the BGP protocol (`p->p.disabled = 1`).
 
+Besides a misbehaving peer, this can also happen when the stream gets
+desynchronized (e.g., a peer bug producing a wrong message length): instead
+of stopping after NOTIFICATION (1, 1) and reconnecting automatically, BIRD
+still dispatches the misaligned payload bytes as a message. If they happen
+to parse as a NOTIFICATION, even with default config BIRD logs a bogus
+"Received: ..." error (overwriting last_error), and with `disable after
+cease` it can permanently disable the session.
+
 Reproducer (no external dependencies)
 -------------------------------------
 Minimal bird.conf:
