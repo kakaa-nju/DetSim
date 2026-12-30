@@ -53,7 +53,9 @@
 #include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/signal.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <sys/user.h>
 #include <sys/wait.h>
@@ -1030,6 +1032,60 @@ void parse_mapping_text(std::string_view text, std::vector<maps_item>& items)
     text.remove_prefix(newline + 1);
   }
 }
+void recreate_stack_mapping(int pid, const maps_item &saved)
+{
+  const uint64_t len = saved.end - saved.start;
+  const int prot = mapping_protection(saved.flags);
+  const uint64_t result = tracee_do_syscall(
+      pid, SYS_mmap, saved.start, len, prot,
+      MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED | MAP_GROWSDOWN,
+      static_cast<uint64_t>(-1), 0);
+  if (result != saved.start)
+    throw std::runtime_error("Cannot recreate stack snapshot mapping");
+}
+
+void recreate_file_backed_mapping(int pid, const maps_item &saved)
+{
+  const size_t name_len = std::strlen(saved.name);
+  if (name_len == 0 || saved.name[0] != '/' ||
+      name_len >= sizeof(saved.name) - 1 ||
+      (saved.offset & (PAGE_SIZE - 1)) != 0)
+    throw std::runtime_error("Cannot recreate missing or replaced file-backed/named snapshot mapping");
+
+  struct stat st{};
+  if (::stat(saved.name, &st) != 0 || !S_ISREG(st.st_mode) ||
+      major(st.st_dev) != saved.a || minor(st.st_dev) != saved.b ||
+      static_cast<uint64_t>(st.st_ino) != saved.inode)
+    throw std::runtime_error("Cannot recreate missing or replaced file-backed/named snapshot mapping");
+
+  // Use scratch_page + 0xa00 (disjoint from 0x400..0x7ff carrier trampoline
+  // and 0x800..0x9ff process_state scratch).
+  const uintptr_t kPathScratch = scratch_page + 0xa00;
+  if (name_len + 1 > PAGE_SIZE - 0xa00)
+    throw std::runtime_error("Cannot recreate missing or replaced file-backed/named snapshot mapping");
+
+  tracee_write_mem(pid, reinterpret_cast<void *>(kPathScratch), saved.name, name_len + 1);
+  const int64_t fd = static_cast<int64_t>(tracee_do_syscall(
+      pid, SYS_openat, static_cast<uint64_t>(AT_FDCWD), kPathScratch,
+      O_RDONLY | O_CLOEXEC, 0, 0, 0));
+  if (fd < 0)
+    throw std::runtime_error("Cannot recreate missing or replaced file-backed/named snapshot mapping");
+
+  struct FdCloser {
+    int pid;
+    uint64_t fd;
+    ~FdCloser() {
+      tracee_do_syscall(pid, SYS_close, fd, 0, 0, 0, 0, 0);
+    }
+  } closer{pid, static_cast<uint64_t>(fd)};
+
+  const uint64_t mapped = tracee_do_syscall(
+      pid, SYS_mmap, saved.start, saved.end - saved.start,
+      mapping_protection(saved.flags), MAP_PRIVATE | MAP_FIXED,
+      static_cast<uint64_t>(fd), saved.offset);
+  if (mapped != saved.start)
+    throw std::runtime_error("Cannot recreate file-backed snapshot mapping");
+}
 }
 
 void tracee_state::restore_memory_mappings(
@@ -1070,6 +1126,26 @@ void tracee_state::restore_memory_mappings_unchecked(
   LOG_DEBUG("new maps has %d and old maps has %d items", maps_saved.size(),
             maps_old.size());
 
+  // Remove portions absent from the saved map FIRST, preserving split/merged
+  // neighbors and the tracer's injection page. Doing removal before recreation
+  // clears Linux's stack_guard_gap and frees target ranges before MAP_GROWSDOWN
+  // or MAP_FIXED file-backed recreation runs. Heap extent is restored by brk.
+  for (const auto& live : maps_old) {
+    if (excluded_mapping(live) || !strcmp(live.name, "[heap]")) continue;
+    uint64_t cursor = live.start;
+    for (const auto& saved : maps_saved) {
+      if (saved.end <= cursor || saved.start >= live.end) continue;
+      if (saved.start > cursor &&
+          tracee_do_syscall(pid, SYS_munmap, cursor, saved.start - cursor, 0, 0, 0, 0) != 0)
+        throw std::runtime_error("Cannot remove extra snapshot mapping range");
+      cursor = std::min(live.end, saved.end);
+      if (cursor == live.end) break;
+    }
+    if (cursor < live.end &&
+        tracee_do_syscall(pid, SYS_munmap, cursor, live.end - cursor, 0, 0, 0, 0) != 0)
+      throw std::runtime_error("Cannot remove extra snapshot mapping range");
+  }
+
   // Restore ranges rather than matching VMA endpoints: mprotect may split or
   // merge VMAs while leaving the same underlying private mapping intact.
   for (const auto& saved : maps_saved) {
@@ -1085,30 +1161,18 @@ void tracee_state::restore_memory_mappings_unchecked(
       if (cursor == saved.end) break;
     }
     if (cursor != saved.end) {
-      if (saved.inode || saved.name[0])
+      if (!saved.inode && !saved.name[0]) {
+        void* result = tracee_do_mmap(pid, saved.start, saved.end, mapping_protection(saved.flags));
+        if (reinterpret_cast<uint64_t>(result) != saved.start)
+          throw std::runtime_error("Cannot recreate anonymous snapshot mapping");
+      } else if (!saved.inode && !strcmp(saved.name, "[stack]")) {
+        recreate_stack_mapping(pid, saved);
+      } else if (saved.inode != 0 && saved.name[0] == '/') {
+        recreate_file_backed_mapping(pid, saved);
+      } else {
         throw std::runtime_error("Cannot recreate missing or replaced file-backed/named snapshot mapping");
-      void* result = tracee_do_mmap(pid, saved.start, saved.end, mapping_protection(saved.flags));
-      if (reinterpret_cast<uint64_t>(result) != saved.start)
-        throw std::runtime_error("Cannot recreate anonymous snapshot mapping");
+      }
     }
-  }
-
-  // Remove only portions absent from the saved map, preserving split/merged
-  // neighbors and the tracer's injection page. Heap extent is restored by brk.
-  for (const auto& live : maps_old) {
-    if (excluded_mapping(live) || !strcmp(live.name, "[heap]")) continue;
-    uint64_t cursor = live.start;
-    for (const auto& saved : maps_saved) {
-      if (saved.end <= cursor || saved.start >= live.end) continue;
-      if (saved.start > cursor &&
-          tracee_do_syscall(pid, SYS_munmap, cursor, saved.start - cursor, 0, 0, 0, 0) != 0)
-        throw std::runtime_error("Cannot remove extra snapshot mapping range");
-      cursor = std::min(live.end, saved.end);
-      if (cursor == live.end) break;
-    }
-    if (cursor < live.end &&
-        tracee_do_syscall(pid, SYS_munmap, cursor, live.end - cursor, 0, 0, 0, 0) != 0)
-      throw std::runtime_error("Cannot remove extra snapshot mapping range");
   }
 
   /* Return saved mappings for further processing */

@@ -1639,6 +1639,14 @@ int emu_setsockopt(int sockfd, int level, int optname, const void *optval,
   int maximum = 0;
   if (level == SOL_SOCKET && optname == SO_REUSEADDR) setting = &socket.reuse_address;
   else if (level == SOL_SOCKET && optname == SO_KEEPALIVE) setting = &socket.keep_alive;
+  else if (level == SOL_SOCKET && (optname == SO_SNDTIMEO || optname == SO_RCVTIMEO)) {
+    if (optlen < sizeof(struct timeval)) return -EINVAL;
+    struct timeval tv{};
+    if (!guest_read_exact(ptmc_state.pids[ptmc_state.cursor], optval, &tv, sizeof(tv)))
+      return -EFAULT;
+    if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000) return -EDOM;
+    return 0;
+  }
   else if (level == IPPROTO_TCP && optname == TCP_NODELAY && socket.type == SOCK_STREAM)
     setting = &socket.no_delay;
   else if (level == IPPROTO_TCP && socket.type == SOCK_STREAM) {
