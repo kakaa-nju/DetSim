@@ -24,6 +24,9 @@ constexpr size_t BGP_OUT_CONN_BASE   = 416;
 constexpr size_t BGP_OUT_CONN_STATE  = 432;
 constexpr size_t BGP_IN_CONN_BASE    = 568;
 constexpr size_t BGP_IN_CONN_STATE   = 584;
+constexpr size_t BGP_GR_TIMER_PTR    = 904;
+
+constexpr size_t TIMER_EXPIRES       = 40;
 
 constexpr size_t CONN_REMOTE_CAPS    = 56;
 constexpr size_t CONN_NOTIFY_CODE    = 116;
@@ -211,6 +214,30 @@ static int check_marker_error_integrity(int node, uint64_t bp) {
   return 0;
 }
 
+// P5: When a BGP protocol is UP (BS_ESTABLISHED) and gr_active_num == 0,
+//     p->gr_timer must NOT remain armed (expires == 0). Otherwise a leaked
+//     gr_timer from a prior LLGR cycle fires and tears down the live session.
+static int check_no_leaked_gr_timer(int node, uint64_t bp) {
+  uint8_t proto_st = 0, gr_active_num = 0;
+  if (!read_val(node, bp + bird_layout::PROTO_STATE, proto_st)) return 0;
+  if (!read_val(node, bp + bird_layout::BGP_GR_ACTIVE_NUM, gr_active_num)) return 0;
+  if (proto_st != 2 /* PS_UP */ || gr_active_num != 0) return 0;
+
+  uint64_t gr_timer = 0;
+  if (!read_val(node, bp + bird_layout::BGP_GR_TIMER_PTR, gr_timer) || !safe_ptr(gr_timer))
+    return 0;
+  int64_t expires = 0;
+  if (!read_val(node, gr_timer + bird_layout::TIMER_EXPIRES, expires)) return 0;
+  if (expires != 0) {
+    fprintf(stderr,
+            "[check_bird] VIOLATION P5 (leaked_gr_timer_on_established) node=%d "
+            "proto_state=PS_UP gr_active_num=0 gr_timer->expires=%lld (must be 0)\n",
+            node, (long long)expires);
+    return 1;
+  }
+  return 0;
+}
+
 extern "C" int check(void) {
   int result = 0;
   for (int node = 0; node < NP; ++node) {
@@ -234,6 +261,7 @@ extern "C" int check(void) {
         result |= check_bgp_channels(node, p);
         result |= check_valid_addpath_caps(node, p);
         result |= check_marker_error_integrity(node, p);
+        result |= check_no_leaked_gr_timer(node, p);
       }
       p = next;
     }

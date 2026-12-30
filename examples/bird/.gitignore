@@ -2,6 +2,7 @@ bird/
 plugins/*.so
 clients/bgp_peer_bug01
 clients/bgp_peer_bug02
+clients/bgp_peer_bug04
 **/sstate/
 **/memory/
 **/.tracer.lock
