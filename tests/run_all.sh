@@ -46,7 +46,7 @@ say() { printf '%s\n' "$*"; }
 fail() { say "FAIL: $*" >&2; failed=$((failed + 1)); }
 
 # ---------------------------------------------------------------- dedicated --
-DEDICATED="snapshot_repro symbol_relocation userstate fs_choice sys_choice fault_budget_caller por_reduction guided_search mt_canonical crash_restart readv_shutdown_chmod posix_syscalls_vfs net_partition"
+DEDICATED="snapshot_repro symbol_relocation userstate fs_choice sys_choice fault_budget_caller por_reduction guided_search mt_canonical crash_restart readv_shutdown_chmod posix_syscalls_vfs net_partition snapshot_mapping_restore"
 
 # ------------------------------------------------------------------- helpers --
 json_nodes() {
