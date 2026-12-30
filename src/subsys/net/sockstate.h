@@ -96,11 +96,19 @@ struct Socket
   std::map<uint64_t, TcpConnection> established_connections;
 
   bool reuse_address = false;
+  bool reuse_port = false;
+  bool dont_route = false;
+  bool broadcast = false;
   bool no_delay = false;
   bool keep_alive = false;
   int keep_idle = 7200;
   int keep_interval = 75;
   int keep_count = 9;
+  int ip_ttl = 64;
+  int ip_tos = 0;
+  int ip_minttl = 0;
+  int rcvbuf = 212992;
+  int sndbuf = 212992;
   bool shut_rd = false;
   bool shut_wr = false;
 

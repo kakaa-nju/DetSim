@@ -1,0 +1,6 @@
+{
+  "Loglevel": 3,
+  "Nodes": 1,
+  "Tracee": [["./test"]],
+  "Addr": ["192.168.0.1"]
+}
