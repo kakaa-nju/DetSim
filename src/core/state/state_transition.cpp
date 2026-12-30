@@ -1,4 +1,5 @@
 #include "state_transition.h"
+#include "commands.h"
 #include "config.h"
 #include <algorithm>
 #include "state_view.h"
@@ -158,6 +159,14 @@ void handle_user_choice()
   }
   else
   {
+    /* In batch mode (-b) or when stdin is a background TTY (e.g. under `timeout`),
+     * never invoke readline() (which triggers SIGTTIN/SIGTTOU stop). */
+    if (is_batch_mode() || stdin_is_background_tty())
+    {
+      UI_LOG_INFO("Batch/non-interactive choice fallback: selecting 0 of %d", ptmc_state.n_choose);
+      ptmc_state.choose = 0;
+      return;
+    }
     /* Fallback to readline */
     static char *line_read;
     UI_LOG_INFO("Here comes with %d choices.", ptmc_state.n_choose);
@@ -460,6 +469,31 @@ std::vector<ActorAction> enabled_actor_actions(const sys_state& source) {
         emit_for_node(p);
     }
   }
+
+  // Append network partition (isolate/heal) actions when enabled.
+  if (scfg.net_fault.enabled) {
+    auto emit_net_for_node = [&](int p) {
+      if (p < 0 || p >= NP || p >= 64 || DISDEAD(source.status[p]))
+        return;
+      const bool isolated = source.net_drop_mask[p] != 0;
+      if (!isolated &&
+          source.partitions_used < scfg.net_fault.max_partitions &&
+          (scfg.fault_budget < 0 ||
+           source.faults_used < static_cast<uint32_t>(scfg.fault_budget))) {
+        result.push_back({p, 0, TransitionAction::NetIsolate});
+      }
+      if (isolated && scfg.net_fault.allow_heal) {
+        result.push_back({p, 0, TransitionAction::NetHeal});
+      }
+    };
+    if (scfg.net_fault.nodes.empty()) {
+      for (int p = 0; p < NP; ++p)
+        emit_net_for_node(p);
+    } else {
+      for (int p : scfg.net_fault.nodes)
+        emit_net_for_node(p);
+    }
+  }
   return result;
 }
 
@@ -627,6 +661,94 @@ static TransitionResult execute_crash_restart(const sys_state &source_state,
   return result;
 }
 
+static TransitionResult execute_net_partition(const sys_state &source_state,
+                                              int node, bool isolate)
+{
+  TransitionResult result;
+  if (node < 0 || node >= NP || node >= 64)
+    throw std::runtime_error("Network partition node index out of range");
+  if (source_state.property_failed)
+    throw std::runtime_error("Cannot execute a terminal property violation; load a predecessor state first");
+
+  auto t1 = std::chrono::high_resolution_clock::now();
+  source_state.recover_running_state();
+  auto t2 = std::chrono::high_resolution_clock::now();
+  result.restore_time = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1);
+
+  struct syscall_info new_syscalls[NP][MAX_THREADS_PER_PROCESS]{};
+  for (int i = 0; i < NP; ++i)
+    for (int t = 0; t < MAX_THREADS_PER_PROCESS; ++t)
+      new_syscalls[i][t] = source_state.child[i].si[t];
+
+  std::array<uint64_t, NP> next_mask = source_state.net_drop_mask;
+  if (isolate) {
+    uint64_t all_others = 0;
+    for (int other = 0; other < NP && other < 64; ++other) {
+      if (other == node) continue;
+      all_others |= (1ULL << other);
+      if (detsim::search::search_config().net_fault.symmetric)
+        next_mask[other] |= (1ULL << node);
+    }
+    next_mask[node] |= all_others;
+  } else {
+    next_mask[node] = 0;
+    for (int other = 0; other < NP && other < 64; ++other) {
+      next_mask[other] &= ~(1ULL << node);
+    }
+  }
+  ptmc_state.running_state.net_drop_mask = next_mask;
+
+  const int transition_choice =
+      isolate ? DETSIM_CHOICE_NET_ISOLATE : DETSIM_CHOICE_NET_HEAL;
+  detsim::search::audit::syscall(transition_choice);
+
+  auto t3 = std::chrono::high_resolution_clock::now();
+  {
+    const detsim::profile::DetailScope capture_scope(detsim::profile::kCaptureTotal);
+    result.new_state = sys_state(new_syscalls, &source_state, false);
+  }
+  result.new_state.net_drop_mask = next_mask;
+  result.new_state.faults_used = source_state.faults_used + (isolate ? 1u : 0u);
+  result.new_state.partitions_used = source_state.partitions_used + (isolate ? 1u : 0u);
+
+  std::vector<std::string> failures;
+  {
+    const detsim::profile::DetailScope assertions_scope(detsim::profile::kCheckAssertions);
+    failures = check_assertions(result.new_state, node);
+  }
+  result.property_violation = !failures.empty();
+  {
+    const detsim::profile::DetailScope user_state_scope(detsim::profile::kUserStateCapture);
+    result.new_state.capture_user_state();
+  }
+  result.new_state.abstract_hash =
+      detsim::user_plugin::compute_abstract_state(result.new_state);
+  result.new_state.has_abstract_hash = true;
+  result.new_state.property_failed = result.property_violation;
+  {
+    detsim::profile::Scope commit_scope(detsim::profile::kCheckpoint);
+    const detsim::profile::DetailScope commit_detail(detsim::profile::kCommitMetadata);
+    result.new_state.commit_metadata();
+  }
+  report_property_failures(result.new_state, failures);
+  auto t4 = std::chrono::high_resolution_clock::now();
+  result.save_time =
+      std::chrono::duration_cast<std::chrono::microseconds>(t4 - t3);
+  result.code = CKPT_YES;
+  result.last_step_was_local = false;
+
+  {
+    const detsim::profile::DetailScope tree_scope(detsim::profile::kTreeAdd);
+    state_tree_add(source_state, result.new_state, node, transition_choice);
+  }
+  detsim::search::audit::edge(source_state.ss_hash, result.new_state.ss_hash,
+                              node, 0, transition_choice, 0,
+                              static_cast<int>(CKPT_YES),
+                              result.property_violation);
+  ptmc_state.running_state = result.new_state;
+  return result;
+}
+
 TransitionResult state_transition(const sys_state &source_state,
                                   int process_index, int requested_thread, TransitionAction action)
 {
@@ -640,6 +762,11 @@ TransitionResult state_transition(const sys_state &source_state,
       action == TransitionAction::CrashPowerLoss) {
     return execute_crash_restart(source_state, process_index,
                                  action == TransitionAction::CrashPowerLoss);
+  }
+  if (action == TransitionAction::NetIsolate ||
+      action == TransitionAction::NetHeal) {
+    return execute_net_partition(source_state, process_index,
+                                 action == TransitionAction::NetIsolate);
   }
   if (action != TransitionAction::Normal && action != TransitionAction::Timeout)
     throw std::runtime_error("Invalid transition action");

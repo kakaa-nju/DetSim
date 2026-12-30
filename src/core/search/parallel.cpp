@@ -513,6 +513,8 @@ Report run_parallel(const sys_state& root, const Options& options) {
                     require((edge->actor.action == TransitionAction::Timeout && edge->choice == DETSIM_CHOICE_TIMEOUT) ||
                             (edge->actor.action == TransitionAction::CrashClean && edge->choice == DETSIM_CHOICE_CRASH_CLEAN) ||
                             (edge->actor.action == TransitionAction::CrashPowerLoss && edge->choice == DETSIM_CHOICE_CRASH_POWERLOSS) ||
+                            (edge->actor.action == TransitionAction::NetIsolate && edge->choice == DETSIM_CHOICE_NET_ISOLATE) ||
+                            (edge->actor.action == TransitionAction::NetHeal && edge->choice == DETSIM_CHOICE_NET_HEAL) ||
                             (edge->actor.action == TransitionAction::Normal && edge->choice >= -1), "Invalid worker edge choice");
                     require(edge->result_code >= CKPT_NO && edge->result_code <= CKPT_STOP,
                             "Invalid/discarded worker edge result");
@@ -542,7 +544,9 @@ Report run_parallel(const sys_state& root, const Options& options) {
                                    {"thread",edge->actor.thread},{"choice",edge->choice},{"choice_count",edge->choice_count},
                                    {"action",edge->actor.action == TransitionAction::Timeout ? "timeout" :
                                              edge->actor.action == TransitionAction::CrashClean ? "clean_crash" :
-                                             edge->actor.action == TransitionAction::CrashPowerLoss ? "powerloss_crash" : "normal"},
+                                             edge->actor.action == TransitionAction::CrashPowerLoss ? "powerloss_crash" :
+                                             edge->actor.action == TransitionAction::NetIsolate ? "net_isolate" :
+                                             edge->actor.action == TransitionAction::NetHeal ? "net_heal" : "normal"},
                                    {"result_code",edge->result_code},{"violation",edge->property_violation}});
                     // A validated counterexample is existential evidence. It
                     // survives loss of the worker before its completion receipt;

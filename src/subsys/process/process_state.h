@@ -39,6 +39,7 @@ public:
 };
 
 std::array<char,16> capture_native_thread_comm(int pid);
+void fill_deterministic_random_bytes(ProcessKernelState& state, unsigned char* out, size_t count);
 long emu_process_syscall(const syscall_info& info);
 // Called once after the startup prelude and scratch page initialization.
 // Imports supported inherited state and rejects kernel state not yet modeled.

@@ -10,6 +10,7 @@
 #include "monitor.h"
 #include "guest.h"
 #include "io.h"
+#include "process/process_state.h"
 #include "state_store.h"
 #include "utils.h"
 #include <mutex>
@@ -616,6 +617,26 @@ int FileSystemState::do_openat(int dirfd, const std::string &input, int flags, m
     throw std::runtime_error("Unsupported virtual open flags");
   if (!fd_manager_)
     return -EMFILE;
+  // Built-in synthetic /dev/urandom and /dev/random character devices.
+  if ((path == "/dev/urandom" || path == "/dev/random") &&
+      !(flags & O_DIRECTORY) && !(flags & O_CREAT) && !filesystem.contains(path)) {
+    const int candidate = fd_manager_->get_next_fd();
+    if (candidate < 0) return -EMFILE;
+    if (open_files.contains(candidate))
+      throw std::runtime_error("Free descriptor still has a virtual file description");
+    const std::string hidden = std::string("\0urandom", 8);
+    if (!filesystem.contains(hidden)) {
+      VFSNode dev;
+      dev.metadata.st_mode = S_IFCHR | 0666;
+      dev.metadata.st_mtim = modeled_fs_time();
+      filesystem.emplace(hidden, std::move(dev));
+    }
+    const int fd = allocate_fd(FdType::FILE,
+        flags & ~(O_CLOEXEC | O_CREAT | O_EXCL | O_TRUNC), (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
+    if (fd < 0) return fd;
+    open_files.emplace(fd, OpenFileDescription{hidden, 0});
+    return fd;
+  }
   std::string checked;
   const bool exclusive = (flags & O_CREAT) && (flags & O_EXCL);
   const int path_error = resolve_path_checked(dirfd, path, checked,
@@ -725,6 +746,15 @@ ssize_t FileSystemState::do_read(int fd, void *buf, size_t count)
   if ((fd_manager_->get_status_flags(fd) & O_ACCMODE) == O_WRONLY)
   {
     return -EBADF;
+  }
+
+  if (S_ISCHR(node.metadata.st_mode) && ofd.path == std::string("\0urandom", 8))
+  {
+    const size_t bytes_to_read = std::min<size_t>(count, 256 * 1024);
+    if (bytes_to_read == 0) return 0;
+    auto &pstate = ptmc_state.process_states[ptmc_state.cursor];
+    fill_deterministic_random_bytes(pstate, static_cast<unsigned char *>(buf), bytes_to_read);
+    return static_cast<ssize_t>(bytes_to_read);
   }
 
   if (static_cast<uint64_t>(ofd.offset) >= node.content.size())
@@ -889,10 +919,12 @@ int FileSystemState::do_close(int fd)
   const std::string path = open_files.at(fd).path;
   open_files.erase(fd);
   release_fd(fd);
-  // Anonymous memfds have no namespace entry from which they can be unlinked;
-  // drop the hidden inode once its last open description is closed.
+  // Anonymous memfds, unlinked orphan inodes, and synthetic /dev/urandom have no
+  // namespace entry; drop the hidden inode once its last open description is closed.
   if (!path.empty() && path[0] == '\0' &&
-      path.rfind(std::string("\0memfd:", 7), 0) == 0) {
+      (path.rfind(std::string("\0memfd:", 7), 0) == 0 ||
+       path.rfind(std::string("\0orphan:", 8), 0) == 0 ||
+       path == std::string("\0urandom", 8))) {
     bool still_open = false;
     for (const auto &[other_fd, description] : open_files) {
       (void)other_fd;
@@ -1036,10 +1068,6 @@ void FileSystemState::require_namespace_mutable(const std::string& path) const
   if (executable != filesystem.end() && S_ISLNK(executable->second.metadata.st_mode) &&
       path == std::string(executable->second.content.begin(), executable->second.content.end()))
     throw std::runtime_error("Running executable namespace mutation is unsupported");
-  for (const auto& [fd, opened] : open_files) {
-    (void)fd;
-    if (opened.path == path) throw std::runtime_error("Open virtual object namespace mutation is unsupported");
-  }
   require_unmapped_file(path);
 }
 
@@ -1064,7 +1092,29 @@ int FileSystemState::do_unlinkat(int dirfd, const std::string& input, unsigned f
   validate_inode_state();
   auto& parent = filesystem.at(leaf.parent);
   const auto timestamp = modeled_fs_time();
-  filesystem.erase(node);
+  bool has_open = false;
+  for (const auto& [ofd, desc] : open_files) {
+    (void)ofd;
+    if (desc.path == leaf.path) { has_open = true; break; }
+  }
+  if (has_open) {
+    uint64_t ino = node->second.metadata.st_ino ? node->second.metadata.st_ino : next_inode_++;
+    std::string orphan_key = std::string("\0orphan:", 8) + std::to_string(ino);
+    while (filesystem.contains(orphan_key)) {
+      ino = next_inode_++;
+      orphan_key = std::string("\0orphan:", 8) + std::to_string(ino);
+    }
+    auto moved = filesystem.extract(node);
+    moved.key() = orphan_key;
+    moved.mapped().metadata.st_ino = ino;
+    filesystem.insert(std::move(moved));
+    for (auto& [ofd, desc] : open_files) {
+      (void)ofd;
+      if (desc.path == leaf.path) desc.path = orphan_key;
+    }
+  } else {
+    filesystem.erase(node);
+  }
   parent.metadata.st_mtim = timestamp;
   return 0;
 }
@@ -1110,11 +1160,40 @@ int FileSystemState::do_renameat2(int olddirfd, const std::string& oldname,
   auto& old_parent = filesystem.at(oldleaf.parent);
   auto& new_parent = filesystem.at(newleaf.parent);
   const auto timestamp = modeled_fs_time();
+  // If the overwritten target has open descriptors, detach it to a hidden orphan inode.
+  if (target != filesystem.end()) {
+    bool target_open = false;
+    for (const auto& [ofd, desc] : open_files) {
+      (void)ofd;
+      if (desc.path == newleaf.path) { target_open = true; break; }
+    }
+    if (target_open) {
+      uint64_t t_ino = target->second.metadata.st_ino ? target->second.metadata.st_ino : next_inode_++;
+      std::string orphan_key = std::string("\0orphan:", 8) + std::to_string(t_ino);
+      while (filesystem.contains(orphan_key)) {
+        t_ino = next_inode_++;
+        orphan_key = std::string("\0orphan:", 8) + std::to_string(t_ino);
+      }
+      auto detached = filesystem.extract(target);
+      detached.key() = orphan_key;
+      detached.mapped().metadata.st_ino = t_ino;
+      filesystem.insert(std::move(detached));
+      for (auto& [ofd, desc] : open_files) {
+        (void)ofd;
+        if (desc.path == newleaf.path) desc.path = orphan_key;
+      }
+    }
+  }
+  const auto remaining_target = filesystem.find(newleaf.path);
   auto moved = filesystem.extract(source);
-  auto replaced = target == filesystem.end() ? decltype(filesystem)::node_type{} : filesystem.extract(target);
+  auto replaced = remaining_target == filesystem.end() ? decltype(filesystem)::node_type{} : filesystem.extract(remaining_target);
   moved.key().swap(prepared_key);
   moved.mapped().metadata.st_ino = inode;
   filesystem.insert(std::move(moved));
+  for (auto& [ofd, desc] : open_files) {
+    (void)ofd;
+    if (desc.path == oldleaf.path) desc.path = newleaf.path;
+  }
   old_parent.metadata.st_mtim = timestamp;
   new_parent.metadata.st_mtim = timestamp;
   return 0;

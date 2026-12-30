@@ -28,6 +28,15 @@
  * ==============================================================================
  */
 
+static bool net_link_blackholed(int src_node, int dst_node)
+{
+  if (src_node < 0 || src_node >= NP || dst_node < 0 || dst_node >= NP)
+    return false;
+  if (dst_node >= 64)
+    return false;
+  return ((ptmc_state.running_state.net_drop_mask[src_node] >> dst_node) & 1ULL) != 0;
+}
+
 std::string format_sockaddr(const struct sockaddr_in &addr)
 {
   char ip[INET_ADDRSTRLEN];
@@ -348,6 +357,7 @@ int SockState::do_connect(int fd, const struct sockaddr *addr,
     }
   }
   Socket *listener = nullptr;
+  int listener_node = -1;
   for (int node = 0; node < NP; ++node) {
     for (auto &[listen_fd, candidate] : ptmc_state.sock_states[node].sockets_) {
       if (!candidate.listening || candidate.type != SOCK_STREAM ||
@@ -358,9 +368,16 @@ int SockState::do_connect(int fd, const struct sockaddr *addr,
       if (effective.s_addr != peer_addr.sin_addr.s_addr) continue;
       if (listener) throw std::runtime_error("Ambiguous TCP listener endpoint");
       listener = &candidate;
+      listener_node = node;
     }
   }
   if (!listener) return -ECONNREFUSED;
+  if (net_link_blackholed(ptmc_state.cursor, listener_node) ||
+      net_link_blackholed(listener_node, ptmc_state.cursor)) {
+    LOG_TRACE("connect(fd=%d, node %d -> %d) blackholed -> -ETIMEDOUT",
+              fd, ptmc_state.cursor, listener_node);
+    return -ETIMEDOUT;
+  }
   if (listener->established_connections.size() >= size_t(listener->backlog))
     throw std::runtime_error("TCP backlog overflow requires unsupported blocking/connect state");
   uint64_t client_key = (uint64_t(local_addr.sin_addr.s_addr) << 32) | local_addr.sin_port;
@@ -554,6 +571,11 @@ ssize_t SockState::do_send_buffer(int fd, const std::string &data)
         auto conn_it = remote_state.tcp_connections_.find(kv.first);
         if (conn_it != remote_state.tcp_connections_.end())
         {
+          if (net_link_blackholed(ptmc_state.cursor, pid)) {
+            LOG_TRACE("send(fd=%d, len=%zu) BLACKHOLED %d -> %d",
+                      fd, len, ptmc_state.cursor, pid);
+            return len;
+          }
           if (!data.empty() && !remote_sock.shut_rd)
             conn_it->second.recv_buffer.push_back(data);
           LOG_TRACE("send(fd=%d, len=%zu) -> peer fd=%d in process %d", fd, len,
@@ -813,9 +835,9 @@ ssize_t SockState::do_sendto(int fd, const void *buf, size_t len, int flags,
     }
   }
 
-  if (recvfd == -1)
+  if (recvfd == -1 || net_link_blackholed(cur, node))
   {
-    /* No receiver - drop packet but report success */
+    /* No receiver or blackholed link - drop packet and report success */
     return len;
   }
 

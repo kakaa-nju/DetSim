@@ -16,6 +16,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <sys/random.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
@@ -107,6 +109,12 @@ void capture_process_kernel_state(int pid,int node) {
     if(threads!=1) throw std::runtime_error("Cannot inspect startup process thread set");
     adopt_thread_signal_mask(node,pid);
     ProcessKernelState captured;
+    {
+        uint64_t z = 0x4d595df4d0f33173ULL + static_cast<uint64_t>(node) * 0x9e3779b97f4a7c15ULL;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        captured.random_state = (z ^ (z >> 31)) | 1ULL;
+    }
     std::array<char,16> captured_comm{};
     uint32_t inherited_altstack_flags=SS_DISABLE;
     const uintptr_t address=scratch_page+0x800;
@@ -256,16 +264,28 @@ long emu_prctl(const emu_context& ctx, const syscall_info& info) {
 
 /* getrlimit and prlimit64 share one table; only their argument layout differs. */
 long emu_resource_limit(const emu_context& ctx, const syscall_info& info, bool extended) {
-    if(extended && (info.args[2] || (static_cast<int32_t>(info.args[0])!=0 &&
-        static_cast<int32_t>(info.args[0])!=logical_process_id(ctx.node))))
-        throw std::runtime_error("Only owned-process resource limit queries are supported");
+    if(extended && (static_cast<int32_t>(info.args[0])!=0 &&
+        static_cast<int32_t>(info.args[0])!=logical_process_id(ctx.node)))
+        throw std::runtime_error("Only owned-process resource limit operations are supported");
     const uint32_t resource=info.args[extended?1:0];
     if(resource>=ctx.state.resource_limits.size()) return -EINVAL;
+    const uint64_t new_limit_addr=extended ? info.args[2] : 0;
     const uint64_t destination=info.args[extended?3:1];
-    if(extended && !destination) return 0;
-    if(destination<scratch_page+4096 && destination>scratch_page-sizeof(KernelResourceLimit))
-        throw std::runtime_error("Resource limit output overlaps reserved syscall scratch page");
-    return ctx.write(destination,ctx.state.resource_limits[resource])?0:-EFAULT;
+    KernelResourceLimit requested{};
+    if(new_limit_addr) {
+        if(!ctx.read(new_limit_addr,requested)) return -EFAULT;
+        if(requested.current>requested.maximum) return -EINVAL;
+        if(requested.maximum>ctx.state.resource_limits[resource].maximum) return -EPERM;
+    }
+    if(destination) {
+        if(destination<scratch_page+4096 && destination>scratch_page-sizeof(KernelResourceLimit))
+            throw std::runtime_error("Resource limit output overlaps reserved syscall scratch page");
+        if(!ctx.write(destination,ctx.state.resource_limits[resource])) return -EFAULT;
+    }
+    if(new_limit_addr) {
+        ctx.state.resource_limits[resource]=requested;
+    }
+    return 0;
 }
 
 long emu_getrlimit(const emu_context& ctx, const syscall_info& info) {
@@ -297,15 +317,32 @@ long emu_getrandom(const emu_context& ctx, const syscall_info& info) {
     const size_t count=std::min<uint64_t>(info.args[1],256*1024);
     if(!count) return 0;
     std::vector<unsigned char> bytes(count);
-    uint64_t seed=ctx.state.random_state;
-    for(size_t i=0;i<count;) {
-        const uint64_t word=random_word(seed);
-        for(unsigned j=0;j<8 && i<count;++j,++i) bytes[i]=word>>(j*8);
-    }
+    ProcessKernelState tmp=ctx.state;
+    fill_deterministic_random_bytes(tmp,bytes.data(),bytes.size());
     if(!guest_write_exact(ctx.pid,reinterpret_cast<void*>(info.args[0]),bytes.data(),bytes.size()))
         return -EFAULT;
-    ctx.state.random_state=seed;
+    ctx.state.random_state=tmp.random_state;
     return count;
+}
+
+long emu_getrusage(const emu_context& ctx, const syscall_info& info) {
+    const int who=static_cast<int>(info.args[0]);
+    if(who!=RUSAGE_SELF && who!=RUSAGE_CHILDREN && who!=RUSAGE_THREAD)
+        return -EINVAL;
+    const uint64_t destination=info.args[1];
+    if(destination<scratch_page+4096 && destination>scratch_page-sizeof(struct rusage))
+        throw std::runtime_error("getrusage output overlaps reserved syscall scratch page");
+    struct rusage value{};
+    return ctx.write(destination,value)?0:-EFAULT;
+}
+
+long emu_wait4(const emu_context& ctx, const syscall_info& info) {
+    (void)ctx;
+    const int options=static_cast<int>(info.args[2]);
+    const int allowed=WNOHANG|WUNTRACED|WCONTINUED|__WCLONE|__WALL|__WNOTHREAD;
+    if(options & ~allowed) return -EINVAL;
+    // DetSim does not model fork() child processes; POSIX wait4 returns ECHILD.
+    return -ECHILD;
 }
 
 /* True when the affinity target names the calling actor or a live logical thread. */
@@ -381,6 +418,15 @@ long emu_umask(const emu_context& ctx, const syscall_info& info) {
 
 } // namespace
 
+void fill_deterministic_random_bytes(ProcessKernelState& state, unsigned char* out, size_t count) {
+    uint64_t seed=state.random_state;
+    for(size_t i=0;i<count;) {
+        const uint64_t word=random_word(seed);
+        for(unsigned j=0;j<8 && i<count;++j,++i) out[i]=word>>(j*8);
+    }
+    state.random_state=seed;
+}
+
 long emu_process_syscall(const syscall_info& info) {
     const emu_context ctx=current_emu_context();
     /* A configured choose_<syscall> replaces the whole process-model result
@@ -391,6 +437,8 @@ long emu_process_syscall(const syscall_info& info) {
     case SYS_prctl: return emu_prctl(ctx,info);
     case SYS_getrlimit: return emu_getrlimit(ctx,info);
     case SYS_prlimit64: return emu_prlimit64(ctx,info);
+    case SYS_getrusage: return emu_getrusage(ctx,info);
+    case SYS_wait4: return emu_wait4(ctx,info);
     case SYS_clock_gettime: case SYS_clock_getres:
         return emu_clock_gettime(ctx,info);
     case SYS_time: return emu_time(ctx,info);

@@ -197,6 +197,31 @@ void configure_search_config(const nlohmann::json& root_cfg) {
           std::numeric_limits<int64_t>::max());
   }
 
+  if (root_cfg.contains("NetworkFault")) {
+    const auto& nf = root_cfg.at("NetworkFault");
+    check_allowed_keys(nf, "NetworkFault",
+                       {"enabled", "symmetric", "allow_heal", "nodes", "max_partitions"});
+    if (nf.contains("enabled"))
+      next.net_fault.enabled = json_bool(nf.at("enabled"), "NetworkFault.enabled");
+    if (nf.contains("symmetric"))
+      next.net_fault.symmetric = json_bool(nf.at("symmetric"), "NetworkFault.symmetric");
+    if (nf.contains("allow_heal"))
+      next.net_fault.allow_heal = json_bool(nf.at("allow_heal"), "NetworkFault.allow_heal");
+    if (nf.contains("nodes")) {
+      const auto& arr = nf.at("nodes");
+      if (!arr.is_array())
+        throw std::runtime_error("NetworkFault.nodes must be an array");
+      for (const auto& entry : arr) {
+        next.net_fault.nodes.push_back(static_cast<int>(
+            json_int_in_range(entry, "NetworkFault.nodes entry", 0, NP - 1)));
+      }
+    }
+    if (nf.contains("max_partitions"))
+      next.net_fault.max_partitions = static_cast<uint32_t>(json_int_in_range(
+          nf.at("max_partitions"), "NetworkFault.max_partitions", 0,
+          std::numeric_limits<uint32_t>::max()));
+  }
+
   // Environment variable overrides
   if (const char* v = std::getenv("DETSIM_FAULT_BUDGET"); v && *v) {
     next.fault_budget = static_cast<int>(parse_env_int(
@@ -257,7 +282,13 @@ std::string search_config_identity() {
         {"power_loss", g_config.crash.power_loss},
         {"nodes", g_config.crash.nodes},
         {"max_crashes", g_config.crash.max_crashes},
-        {"restart_delay_ms", g_config.crash.restart_delay_ms}}}};
+        {"restart_delay_ms", g_config.crash.restart_delay_ms}}},
+      {"net_fault",
+       {{"enabled", g_config.net_fault.enabled},
+        {"symmetric", g_config.net_fault.symmetric},
+        {"allow_heal", g_config.net_fault.allow_heal},
+        {"nodes", g_config.net_fault.nodes},
+        {"max_partitions", g_config.net_fault.max_partitions}}}};
   return id.dump();
 }
 

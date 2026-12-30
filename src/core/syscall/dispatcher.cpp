@@ -133,6 +133,7 @@ SyscallRoute SyscallDispatcher::get_route(int syscall_nr) const
         case SYS_getitimer:
         case SYS_umask:
         case SYS_getrlimit: case SYS_prlimit64: case SYS_prctl:
+        case SYS_getrusage: case SYS_wait4:
             return SyscallRoute(SyscallCategory::EMULATED,
                                SyscallAction::EMULATE,
                                "Time syscall - emulated");
@@ -286,10 +287,10 @@ bool SyscallDispatcher::on_enter(pid_t pid, int syscall_nr, syscall_info& info)
         case SyscallAction::REJECT:
             throw std::runtime_error(std::string(route.description)+": syscall "+std::to_string(syscall_nr));
         case SyscallAction::EMULATE:
-            if (syscall_nr == SYS_prlimit64 && (info.args[2] ||
+            if (syscall_nr == SYS_prlimit64 &&
                 (static_cast<int32_t>(info.args[0]) != 0 &&
-                 static_cast<int32_t>(info.args[0]) != logical_process_id(ptmc_state.cursor))))
-                throw std::runtime_error("Only owned-process prlimit64 queries are supported");
+                 static_cast<int32_t>(info.args[0]) != logical_process_id(ptmc_state.cursor)))
+                throw std::runtime_error("Only owned-process prlimit64 operations are supported");
             if (syscall_nr == SYS_clone) validate_logical_clone(info.args[0]);
             // Block the syscall - will be emulated on exit
             tracee_set_orig_rax(pid, -1);
@@ -503,7 +504,8 @@ int SyscallDispatcher::on_exit(pid_t pid, syscall_info& info)
         case SYS_clock_gettime: case SYS_clock_getres: case SYS_time:
         case SYS_getrandom: case SYS_sysinfo: case SYS_sched_getaffinity: case SYS_rt_sigaction:
         case SYS_setitimer: case SYS_getitimer: case SYS_umask:
-        case SYS_getrlimit: case SYS_prlimit64: case SYS_prctl: {
+        case SYS_getrlimit: case SYS_prlimit64: case SYS_prctl:
+        case SYS_getrusage: case SYS_wait4: {
             const long result=emu_process_syscall(info);
             tracee_set_rax(pid,result);info.rval=result;
             return CKPT_YES;
