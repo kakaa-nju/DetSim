@@ -43,6 +43,7 @@ int cmd_guided(char *args);
 int cmd_pct(char *args);
 int cmd_hybrid(char *args);
 int cmd_crash(char *args);
+int cmd_net(char *args);
 int cmd_q(char *args);
 int cmd_si(char *args);
 int cmd_sw(char *args);
@@ -77,5 +78,7 @@ void cleanup_readline();
 
 /* Read a line from the user (using readline) */
 char* read_line(const char *prompt);
+bool is_batch_mode();
+bool stdin_is_background_tty();
 
 #endif /* __CLI_COMMANDS_H */

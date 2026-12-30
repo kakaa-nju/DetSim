@@ -21,7 +21,9 @@
 enum {
   DETSIM_CHOICE_TIMEOUT = -2,
   DETSIM_CHOICE_CRASH_CLEAN = -3,
-  DETSIM_CHOICE_CRASH_POWERLOSS = -4
+  DETSIM_CHOICE_CRASH_POWERLOSS = -4,
+  DETSIM_CHOICE_NET_ISOLATE = -5,
+  DETSIM_CHOICE_NET_HEAL = -6
 };
 
 /* The model budget counts approximation actions. Spending beyond the initial
@@ -352,6 +354,8 @@ typedef struct sys_state
   bool property_failed = false; // Absorbing property-monitor failure state.
   uint32_t faults_used = 0;     // Number of fault branches taken along this path.
   uint32_t crashes_used = 0;    // Number of crash events injected along this path.
+  uint32_t partitions_used = 0; // Number of network partition events injected.
+  std::array<uint64_t, NP> net_drop_mask{}; // Bit dst in [src] => drop traffic src->dst.
   uint64_t abstract_hash = 0;   // Reserved for Milestone 3 abstraction hashing.
   bool has_abstract_hash = false;
   /* Opaque per-tracee shadow state supplied by the user's UserState plugin.

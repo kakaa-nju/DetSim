@@ -229,6 +229,8 @@ sys_state::sys_state(const struct syscall_info info[][MAX_THREADS_PER_PROCESS],
   property_failed = context.property_failed;
   faults_used = context.faults_used;
   crashes_used = context.crashes_used;
+  partitions_used = context.partitions_used;
+  net_drop_mask = context.net_drop_mask;
   user_state = context.user_state;
   model_identity = context.model_identity;
   // The product snapshot is one stopped cut: check every node before the

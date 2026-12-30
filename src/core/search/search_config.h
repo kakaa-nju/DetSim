@@ -20,6 +20,14 @@ struct CrashConfig {
   int64_t restart_delay_ms = 100;
 };
 
+struct NetworkFaultConfig {
+  bool enabled = false;
+  bool symmetric = true;
+  bool allow_heal = true;
+  std::vector<int> nodes;
+  uint32_t max_partitions = 1;
+};
+
 struct SearchConfig {
   int fault_budget = -1; // -1 = unlimited
   PorMode por = PorMode::None;
@@ -33,6 +41,7 @@ struct SearchConfig {
   int64_t idle_poll_threshold_ms = 100;
   int thread_stack_kb = 0; // 0 = disabled
   CrashConfig crash;
+  NetworkFaultConfig net_fault;
 };
 
 const SearchConfig& search_config();

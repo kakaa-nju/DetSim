@@ -46,7 +46,7 @@ say() { printf '%s\n' "$*"; }
 fail() { say "FAIL: $*" >&2; failed=$((failed + 1)); }
 
 # ---------------------------------------------------------------- dedicated --
-DEDICATED="snapshot_repro symbol_relocation userstate fs_choice sys_choice fault_budget_caller por_reduction guided_search mt_canonical crash_restart readv_shutdown_chmod"
+DEDICATED="snapshot_repro symbol_relocation userstate fs_choice sys_choice fault_budget_caller por_reduction guided_search mt_canonical crash_restart readv_shutdown_chmod posix_syscalls_vfs net_partition"
 
 # ------------------------------------------------------------------- helpers --
 json_nodes() {
@@ -92,8 +92,8 @@ run_case() {
     make_batch "$nodes" "$choice" "$batch"
 
     rm -rf "$dir/memory" "$dir/sstate"
-    (cd "$dir" && DETSIM_SNAPSHOT_BACKEND="$backend" timeout "$timeout_s" \
-        "$tracer" -n -b "$batch" -c "$base.json") > "$log" 2>&1
+    (cd "$dir" && DETSIM_SNAPSHOT_BACKEND="$backend" timeout -k 10 "$timeout_s" \
+        "$tracer" -n -b "$batch" -c "$base.json" < /dev/null) > "$log" 2>&1
     local rc=$?
 
     local bad
@@ -132,7 +132,7 @@ generic_json=()
 for f in "$root"/tests/*/*.json; do
     [ -f "$f" ] || continue
     case "$(basename "$(dirname "$f")")" in
-        snapshot_repro|symbol_relocation|userstate|fault_budget_caller|por_reduction|guided_search|mt_canonical|crash_restart|readv_shutdown_chmod) continue ;;
+        snapshot_repro|symbol_relocation|userstate|fault_budget_caller|por_reduction|guided_search|mt_canonical|crash_restart|readv_shutdown_chmod|posix_syscalls_vfs|net_partition) continue ;;
     esac
     case "$f" in *_violation.json) continue ;; esac
     generic_json+=("$f")

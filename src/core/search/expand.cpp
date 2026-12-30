@@ -79,6 +79,8 @@ bool Expansion::next(TransitionResult& result, int& choice, int& cardinality)
     choice = actor.action == TransitionAction::Timeout ? DETSIM_CHOICE_TIMEOUT :
         actor.action == TransitionAction::CrashClean ? DETSIM_CHOICE_CRASH_CLEAN :
         actor.action == TransitionAction::CrashPowerLoss ? DETSIM_CHOICE_CRASH_POWERLOSS :
+        actor.action == TransitionAction::NetIsolate ? DETSIM_CHOICE_NET_ISOLATE :
+        actor.action == TransitionAction::NetHeal ? DETSIM_CHOICE_NET_HEAL :
         (ptmc_state.n_choose ? ptmc_state.choose : -1);
     cardinality = ptmc_state.n_choose;
     return true;
@@ -111,6 +113,8 @@ bool Expansion::next(TransitionResult& result, int& choice, int& cardinality)
     choice = actors_[current_actor_].action == TransitionAction::Timeout ? DETSIM_CHOICE_TIMEOUT :
         actors_[current_actor_].action == TransitionAction::CrashClean ? DETSIM_CHOICE_CRASH_CLEAN :
         actors_[current_actor_].action == TransitionAction::CrashPowerLoss ? DETSIM_CHOICE_CRASH_POWERLOSS :
+        actors_[current_actor_].action == TransitionAction::NetIsolate ? DETSIM_CHOICE_NET_ISOLATE :
+        actors_[current_actor_].action == TransitionAction::NetHeal ? DETSIM_CHOICE_NET_HEAL :
         (ptmc_state.n_choose ? ptmc_state.choose : -1);
     cardinality = cardinality_;
     if (detsim::search::search_config().por == PorMode::Ample &&

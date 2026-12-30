@@ -248,7 +248,7 @@ Message decode(Reader& in, Type type) {
             if (process > INT32_MAX || thread > INT32_MAX) fail("Invalid worker protocol actor");
             edge.actor.process = int(process); edge.actor.thread = int(thread);
             const auto action = in.scalar<uint8_t>();
-            if (action > uint8_t(TransitionAction::CrashPowerLoss)) fail("Invalid worker protocol action");
+            if (action > uint8_t(TransitionAction::NetHeal)) fail("Invalid worker protocol action");
             edge.actor.action = TransitionAction(action);
             const auto choice = in.scalar<uint32_t>();
             if (choice > INT32_MAX &&

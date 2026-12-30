@@ -5,7 +5,7 @@
 #include <functional>
 #include <chrono>
 #include <stdexcept>
-enum class TransitionAction { Normal, Timeout, CrashClean, CrashPowerLoss };
+enum class TransitionAction { Normal, Timeout, CrashClean, CrashPowerLoss, NetIsolate, NetHeal };
 // Search frames retain scalar actions, never copies of archived resource graphs.
 struct ActorAction {
     int process;

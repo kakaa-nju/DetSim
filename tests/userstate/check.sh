@@ -33,8 +33,8 @@ fail() {
 
 run() {
     local cfg=$1 log=$2
-    (cd "$here" && DETSIM_SNAPSHOT_BACKEND=pages timeout 180 \
-        "$tracer" -n -b cmds.txt -c "$cfg") > "$log" 2>&1 || true
+    (cd "$here" && DETSIM_SNAPSHOT_BACKEND=pages timeout -k 10 180 \
+        "$tracer" -n -b cmds.txt -c "$cfg" < /dev/null) > "$log" 2>&1 || true
 }
 
 # Direction 1: a monotone counter must not be reported.
@@ -54,8 +54,8 @@ echo "PASS: regressing counter, checker reports 3 -> 2"
 
 # Direction 3: a DFS rewind restores the shadow, so a checkpoint reached again
 # after a rollback must not look like a regression.
-(cd "$here" && DETSIM_SNAPSHOT_BACKEND=pages timeout 180 \
-    "$tracer" -n -b cmds.txt -c rewind.json) > "$here/rewind.log" 2>&1 || true
+(cd "$here" && DETSIM_SNAPSHOT_BACKEND=pages timeout -k 10 180 \
+    "$tracer" -n -b cmds.txt -c rewind.json < /dev/null) > "$here/rewind.log" 2>&1 || true
 grep -qF "[CHECK FAILED]" "$here/rewind.log" &&
     { tail -5 "$here/rewind.log" >&2; fail "rewind run raised a check failure"; }
 echo "PASS: rewind restores the shadow"

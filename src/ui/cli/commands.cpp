@@ -183,6 +183,7 @@ static CommandEntry cmd_table[] = {
     {"pct", "Perform PCT walk search <depth> <bug_depth> [runs] [--seed S] [--quiet]", cmd_pct},
     {"hybrid", "Two-stage PCT + BFS search <walk_depth> <bug_depth> <walks> <bfs_depth> [--max-waypoints W] [--seed S] [--quiet]", cmd_hybrid},
     {"crash", "Crash and restart node <node> [clean|powerloss]", cmd_crash},
+    {"net", "Network partition control: net <isolate|heal> <node> | net status", cmd_net},
     {"q", "Exit ptraceMC", cmd_q},
     {"si", "Step selected actor [NONNEGATIVE_CHOICE|timeout]", cmd_si},
     {"sw", "Switch control focus on the n-th process", cmd_sw},
@@ -228,11 +229,29 @@ const CommandEntry* find_command(const char *name) {
  * ====================================================================== */
 
 static char *line_read = NULL;
+static bool g_in_batch_mode = false;
+
+bool is_batch_mode() {
+    return g_in_batch_mode;
+}
+
+bool stdin_is_background_tty() {
+    if (!isatty(STDIN_FILENO)) return false;
+    pid_t fg = tcgetpgrp(STDIN_FILENO);
+    return fg > 0 && fg != getpgrp();
+}
 
 char* read_line(const char *prompt) {
     if (line_read) {
         free(line_read);
         line_read = NULL;
+    }
+
+    if (stdin_is_background_tty()) {
+        return NULL;
+    }
+    if (!isatty(STDIN_FILENO)) {
+        rl_catch_signals = 0;
     }
 
     line_read = readline(prompt);
@@ -886,6 +905,48 @@ int cmd_hybrid(char *args) {
                        max_waypoints, seed);
 }
 
+int cmd_net(char *args) {
+    const char *usage = "Usage: net <isolate|heal> <node> | net status\n";
+    std::istringstream input(args ? args : "");
+    std::string sub;
+    if (!(input >> sub)) {
+        detsim::ui::ui_printf("%s", usage);
+        return 1;
+    }
+    if (sub == "status") {
+        for (int i = 0; i < NP; ++i) {
+            detsim::ui::ui_printf("Node %d drop_mask=0x%llx\n", i,
+                                  (unsigned long long)ptmc_state.running_state.net_drop_mask[i]);
+        }
+        return 0;
+    }
+    if (sub != "isolate" && sub != "heal") {
+        detsim::ui::ui_printf("%s", usage);
+        return 1;
+    }
+    std::string node_str;
+    if (!(input >> node_str)) {
+        detsim::ui::ui_printf("%s", usage);
+        return 1;
+    }
+    int node = -1;
+    const auto r = std::from_chars(node_str.data(), node_str.data() + node_str.size(), node);
+    if (r.ec != std::errc{} || r.ptr != node_str.data() + node_str.size() ||
+        node < 0 || node >= NP) {
+        detsim::ui::ui_printf("Invalid node index (expected 0..%d)\n", NP - 1);
+        return 1;
+    }
+    ptmc_state.cursor = node;
+    const int rc = load_exec_store(sub == "isolate" ? TransitionAction::NetIsolate
+                                                    : TransitionAction::NetHeal);
+    if (rc < 0) {
+        detsim::ui::ui_printf("net %s %d failed\n", sub.c_str(), node);
+        return 1;
+    }
+    detsim::ui::ui_printf("Network %s applied to node %d\n", sub.c_str(), node);
+    return 0;
+}
+
 int cmd_crash(char *args) {
     const char *usage = "Usage: crash <node> [clean|powerloss]\n";
     std::istringstream input(args ? args : "");
@@ -1206,6 +1267,11 @@ int cmd_batch(char *args) {
         return 1;
     }
     in_call = 1;
+    g_in_batch_mode = true;
+    struct BatchGuard {
+        int &flag;
+        ~BatchGuard() { flag = 0; g_in_batch_mode = false; }
+    } guard{in_call};
 
     if (args == NULL) {
         detsim::ui::ui_printf("Usage: batch <filename>\n");

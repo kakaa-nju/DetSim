@@ -66,15 +66,16 @@ void tracee_state::serialize(Archive &ar)
 template <class Archive>
 void sys_state::serialize(Archive &ar)
 {
-  uint32_t magic = 0x4453534d, version = 3, nodes = NP;
+  uint32_t magic = 0x4453534d, version = 4, nodes = NP;
   ar(magic, version, nodes);
-  if (magic != 0x4453534d || version != 3 || nodes != NP)
+  if (magic != 0x4453534d || version != 4 || nodes != NP)
     throw std::runtime_error("Incompatible system-state archive");
   /* The model budget is a per-run statistic with no semantic effect, so it is
    * deliberately excluded from the archived identity: otherwise identical
    * states reached after different numbers of approximations would never
    * deduplicate. */
   ar(ts_hash, status, property_failed, faults_used, crashes_used,
+     partitions_used, cereal::binary_data(net_drop_mask.data(), sizeof(net_drop_mask)),
      abstract_hash, has_abstract_hash);
   // Check lengths before allocation; monitor data belongs to a search branch.
   constexpr uint64_t limit = 64ULL * 1024 * 1024;

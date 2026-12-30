@@ -118,7 +118,10 @@ long emu_read(int fd, void* destination, size_t count) {
       const auto& node=files().filesystem.at(description.path);
       const auto offset=description.offset;
       if (offset<0) throw std::runtime_error("Negative virtual file offset");
-      const size_t available=size_t(offset)>=node.content.size()?0:node.content.size()-size_t(offset);
+      const size_t available =
+          (S_ISCHR(node.metadata.st_mode) && description.path == std::string("\0urandom", 8))
+              ? std::min<size_t>(count, 256 * 1024)
+              : (size_t(offset) >= node.content.size() ? 0 : node.content.size() - size_t(offset));
       std::vector<char> buffer(std::min(count,available));
       const auto result=files().do_read(fd,buffer.data(),buffer.size());
       if (result>0 && !guest_write_exact(ptmc_state.pids[ptmc_state.cursor],destination,buffer.data(),size_t(result))) {
