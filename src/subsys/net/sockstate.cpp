@@ -1186,8 +1186,9 @@ void Socket::serialize(Archive &ar)
   ar(fd, domain, type, protocol, bound, local_family, local_port,
      local_addr_val, connected, listening, peer_family, peer_port,
      peer_addr_val, backlog, pending_connections, established_connections,
-     reuse_address, no_delay, keep_alive, keep_idle, keep_interval, keep_count,
-     shut_rd, shut_wr);
+     reuse_address, reuse_port, dont_route, broadcast, no_delay, keep_alive,
+     keep_idle, keep_interval, keep_count, ip_ttl, ip_tos, ip_minttl,
+     rcvbuf, sndbuf, shut_rd, shut_wr);
 
   local_addr.sin_family = local_family;
   local_addr.sin_port = local_port;
@@ -1636,9 +1637,27 @@ int emu_setsockopt(int sockfd, int level, int optname, const void *optval,
   Socket &socket = it->second;
   bool *setting = nullptr;
   int *numeric_setting = nullptr;
+  int minimum = 1;
   int maximum = 0;
   if (level == SOL_SOCKET && optname == SO_REUSEADDR) setting = &socket.reuse_address;
+  else if (level == SOL_SOCKET && optname == SO_REUSEPORT) setting = &socket.reuse_port;
+  else if (level == SOL_SOCKET && optname == SO_DONTROUTE) setting = &socket.dont_route;
+  else if (level == SOL_SOCKET && optname == SO_BROADCAST) setting = &socket.broadcast;
   else if (level == SOL_SOCKET && optname == SO_KEEPALIVE) setting = &socket.keep_alive;
+  else if (level == SOL_SOCKET && (optname == SO_RCVBUF || optname == SO_SNDBUF)) {
+    numeric_setting = (optname == SO_RCVBUF) ? &socket.rcvbuf : &socket.sndbuf;
+    minimum = 1;
+    maximum = INT_MAX;
+  }
+  else if (level == SOL_SOCKET && optname == SO_BINDTODEVICE) {
+    if (optlen > 0 && optval) {
+      size_t check_len = std::min<size_t>(optlen, 256);
+      std::string dev(check_len, '\0');
+      if (!guest_read_exact(ptmc_state.pids[ptmc_state.cursor], optval, dev.data(), check_len))
+        return -EFAULT;
+    }
+    return 0;
+  }
   else if (level == SOL_SOCKET && (optname == SO_SNDTIMEO || optname == SO_RCVTIMEO)) {
     if (optlen < sizeof(struct timeval)) return -EINVAL;
     struct timeval tv{};
@@ -1646,6 +1665,28 @@ int emu_setsockopt(int sockfd, int level, int optname, const void *optval,
       return -EFAULT;
     if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000) return -EDOM;
     return 0;
+  }
+  else if (level == IPPROTO_IP && socket.domain == AF_INET) {
+    if (optlen < sizeof(int)) return -EINVAL;
+    int value = 0;
+    if (!guest_read_exact(ptmc_state.pids[ptmc_state.cursor], optval, &value, sizeof(value)))
+      return -EFAULT;
+    switch (optname) {
+      case IP_TTL:
+        if (value == -1) { socket.ip_ttl = 64; return 0; }
+        if (value < 1 || value > 255) return -EINVAL;
+        socket.ip_ttl = value;
+        return 0;
+      case IP_TOS:
+        socket.ip_tos = value & 0xff;
+        return 0;
+      case IP_MINTTL:
+        if (value < 0 || value > 255) return -EINVAL;
+        socket.ip_minttl = value;
+        return 0;
+      default:
+        throw std::runtime_error("Unsupported setsockopt IPPROTO_IP option");
+    }
   }
   else if (level == IPPROTO_TCP && optname == TCP_NODELAY && socket.type == SOCK_STREAM)
     setting = &socket.no_delay;
@@ -1664,7 +1705,7 @@ int emu_setsockopt(int sockfd, int level, int optname, const void *optval,
   // These tunings are saved and queryable. The network profile has no TIME_WAIT,
   // Nagle delays, or keepalive timers; they do not enable endpoint aliasing.
   if (numeric_setting) {
-    if (value < 1 || value > maximum) return -EINVAL;
+    if (value < minimum || value > maximum) return -EINVAL;
     *numeric_setting = value;
   } else *setting = value != 0;
   return 0;
@@ -1691,8 +1732,21 @@ int emu_getsockopt(int sockfd, int level, int optname, void *optval,
       default: throw std::runtime_error("Unsupported getsockopt option");
     }
   }
+  else if (level == IPPROTO_IP && sock->domain == AF_INET) {
+    switch (optname) {
+      case IP_TTL: value = sock->ip_ttl; break;
+      case IP_TOS: value = sock->ip_tos; break;
+      case IP_MINTTL: value = sock->ip_minttl; break;
+      default: throw std::runtime_error("Unsupported getsockopt IPPROTO_IP option");
+    }
+  }
   else if (level == SOL_SOCKET) switch (optname) {
     case SO_REUSEADDR: value = sock->reuse_address; break;
+    case SO_REUSEPORT: value = sock->reuse_port; break;
+    case SO_DONTROUTE: value = sock->dont_route; break;
+    case SO_BROADCAST: value = sock->broadcast; break;
+    case SO_RCVBUF: value = sock->rcvbuf; break;
+    case SO_SNDBUF: value = sock->sndbuf; break;
     case SO_KEEPALIVE: value = sock->keep_alive; break;
     case SO_ACCEPTCONN: value = sock->listening; break;
     case SO_TYPE: value = sock->type; break;
