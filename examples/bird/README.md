@@ -1,0 +1,34 @@
+# BIRD 2.x (BGP) as a DetSim SUT
+
+This directory adapts **BIRD 2.x** (forked from `CZ-NIC/bird` `master`, BIRD 2.20.0+ commit `7372d1f27`, branch `feat/detsim-adapt` on `kakaa-nju/bird`) into a verified DetSim system under test, and documents **two genuine new bugs** discovered in upstream BIRD 2.x `proto/bgp/packets.c`.
+
+## Generic DetSim Extensions (`feat/bird2-support`)
+
+All DetSim extensions are general-purpose POSIX/Linux emulations (zero BIRD-specific logic):
+- **`src/subsys/net/sockstate.{h,cpp}`**: Added generic `setsockopt`/`getsockopt` and `Socket::serialize()` support for `SOL_SOCKET` (`SO_REUSEPORT`, `SO_DONTROUTE`, `SO_BROADCAST`, `SO_RCVBUF`, `SO_SNDBUF`, `SO_BINDTODEVICE`) and `IPPROTO_IP` (`IP_TTL`, `IP_TOS`, `IP_MINTTL`).
+- **`src/subsys/process/process_state.cpp`**: Added generic `prctl(PR_SET_THP_DISABLE)` and `prctl(PR_GET_THP_DISABLE)`.
+- **`tests/sockopt_prctl/`**: Unit test verifying all newly added socket options and `prctl` options under DetSim.
+
+## Minimal, Logic-Preserving BIRD 2.x Patch (`patches/0001-detsim-adapt.patch`)
+
+100% of `proto/bgp/*`, `nest/*`, `filter/*`, and `lib/*` are untouched. Only 65 lines across 3 `sysdep/unix/` files are guarded under `#ifdef DETSIM_ADAPT`:
+- `sysdep/unix/main.c`: `-s none` skips `AF_UNIX` control socket (`test_old_bird`/`cli_init_unix`); `-I <name>:<ip>/<pxlen>` registers a static virtual IPv4 interface via BIRD's standard `if_update()`/`ifa_update()` without `AF_NETLINK`.
+- `sysdep/unix/log.c`: skips `openlog()`/`closelog()` (`/dev/log` `AF_UNIX`).
+- `sysdep/unix/krt.c`: guards `!kif_proto` in `kif_get_iface_config()` when `protocol device` is omitted.
+
+## Verified Gates
+
+- **Gate G1 (`configs/ebgp_2node/`, `NP=2`)**: Two BIRD 2.x nodes (`192.168.0.1` AS 65001, `192.168.0.2` AS 65002) reach `BGP session established`, exchange `OPEN`/`KEEPALIVE`/`UPDATE`/`END-OF-RIB`, and install each other's prefixes (`10.1.0.0/24`, `10.2.0.0/24`) in `master4`.
+- **Gate G2 (`configs/ebgp_3node/`, `NP=3`)**: Full-mesh 3-node eBGP + Graceful Restart + ADD-PATH converges with all sessions `Established` and `END-OF-RIB` exchanged.
+- **Gate G3 (`configs/ebgp_3node/ebgp_3node_hunt.json`, `NP=3`, `DETSIM_SNAPSHOT_BACKEND=pages`)**:
+  - `guided 20 --max-states 80`: 80 unique states / 151 steps, 0 violations.
+  - `pct 20 2 5`: 154 unique states / 100 steps, 0 violations.
+
+## Newly Discovered Bugs in Upstream `CZ-NIC/bird` `master` (`7372d1f27`)
+
+Both bugs were caught deterministically inside DetSim by `plugins/check_bird_np2.so` and independently reproduced on **vanilla unmodified** `CZ-NIC/bird` `master` (`7372d1f27`, compiled without `-DDETSIM_ADAPT`):
+
+1. **[BUG-01](bugs/BUG-01-bgp-rx-marker-fallthrough/REPORT.md)** (`proto/bgp/packets.c:4048-4064`, `bgp_rx()`):
+   - Broken `break;` on invalid BGP marker exits only the inner `for (i=0; i<16; i++)` loop and falls through into `bgp_rx_packet()` on the corrupted, already-`BS_CLOSE` frame — overwriting RFC 4271 `NOTIFICATION(1,1)` with `(1,2)`/`(5,0)` and allowing a corrupted non-`0xff` frame with `type=3` (`Cease/Admin Shutdown`) to **permanently disable** the BGP protocol (`Disabled after Cease notification`).
+2. **[BUG-02](bugs/BUG-02-bgp-addpath-cap-fallthrough/REPORT.md)** (`proto/bgp/packets.c:601-619`, `bgp_read_capabilities()`):
+   - Broken `break;` in the ADD-PATH capability (RFC 7911, code 69) validation loop exits only the validation `for` loop and falls through into the application loop — unconditionally writing unknown/invalid Send/Receive values (e.g. `0xFF`) into `ac->add_path` and enabling ADD-PATH TX/RX despite logging `"Got ADD-PATH capability with unknown value 255, ignoring"`.
