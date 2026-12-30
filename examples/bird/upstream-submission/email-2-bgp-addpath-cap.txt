@@ -3,7 +3,7 @@ Subject: [PATCH] BGP: Ignore ADD-PATH capability on unknown send/receive value
 
 Hi BIRD maintainers,
 
-In bgp_read_capabilities() (proto/bgp/packets.c:611-633, case 69, master
+In bgp_read_capabilities() in proto/bgp/packets.c (case 69, master
 7372d1f27c4d), when an ADD-PATH capability (RFC 7911) contains an unknown
 Send/Receive value (0 or > 3), BIRD logs that it is ignoring the capability,
 but `break;` only exits the validation `for` loop rather than `case 69`:
@@ -87,7 +87,7 @@ Reproducer (BIRD 2.20.0+ master 7372d1f27c4d, Python 3 stdlib only):
 Before fix:
   <WARN> b1: Got ADD-PATH capability with unknown value 255, ignoring
   <TRACE> b1: BGP session established
-  ac->add_path == 255 (ADD-PATH TX/RX enabled despite warning; 8-byte NLRI with Path ID)
+  UPDATE NLRI len=8 hex=00000002180a0100 (4-byte Path ID prepended despite warning)
 
 After fix:
   <WARN> b1: Got ADD-PATH capability with unknown value 255, ignoring

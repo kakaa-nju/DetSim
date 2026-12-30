@@ -4,7 +4,7 @@ Affected version: BIRD 2.20.0+ (master commit 7372d1f27c4d)
 
 Summary
 -------
-In bgp_read_capabilities() (proto/bgp/packets.c:611-630, case 69 for RFC 7911
+In bgp_read_capabilities() in proto/bgp/packets.c (case 69 for RFC 7911
 ADD-PATH capability), BIRD validates each 4-byte entry before applying it:
 
   for (i = 0; i < cl; i += 4)
@@ -31,7 +31,7 @@ instead of `case 69`. Execution falls straight through into the second `for`
 loop and unconditionally stores the invalid byte (for example 0xff or 0x05)
 into `ac->add_path`.
 
-Because bgp_conn_enter_established_state() (proto/bgp/bgp.c:1334-1335) tests
+Because bgp_conn_enter_established_state() in proto/bgp/bgp.c tests
 bitmasks `(rem->add_path & BGP_ADD_PATH_RX)` and
 `(rem->add_path & BGP_ADD_PATH_TX)`, any unknown value with bit 0 or bit 1
 set silently enables ADD-PATH RX/TX on the session even though BIRD logged
@@ -96,8 +96,15 @@ Observed output:
   2026-12-30 18:55:58.587 <WARN> b1: Got ADD-PATH capability with unknown value 255, ignoring
   2026-12-30 18:55:58.587 <TRACE> b1: BGP session established
 
-While Established, `ac->add_path` is 255 (0xff) instead of 0, so
-`c->add_path_rx` and `c->add_path_tx` are both enabled despite the warning.
+Before fix:
+  <WARN> b1: Got ADD-PATH capability with unknown value 255, ignoring
+  <TRACE> b1: BGP session established
+  UPDATE NLRI len=8 hex=00000002180a0100 (4-byte Path ID prepended despite warning)
+
+After fix:
+  <WARN> b1: Got ADD-PATH capability with unknown value 255, ignoring
+  <TRACE> b1: BGP session established
+  UPDATE NLRI len=4 hex=180a0100 (standard 4-byte NLRI, ADD-PATH properly ignored)
 
 Expected behavior:
 Per RFC 7911 Section 4, when any entry in the ADD-PATH capability contains

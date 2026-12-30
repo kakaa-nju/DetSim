@@ -4,7 +4,7 @@ Affected version: BIRD 2.20.0+ (master commit 7372d1f27c4d)
 
 Summary
 -------
-In bgp_rx() (proto/bgp/packets.c:4048-4064), when a received BGP message
+In bgp_rx() in proto/bgp/packets.c, when a received BGP message
 contains an invalid 16-byte marker (any byte != 0xff), BIRD calls
 bgp_error(conn, 1, 1, NULL, 0) to report "Connection Not Synchronized"
 (RFC 4271 Section 6.1) and transitions the connection to BS_CLOSE, then
@@ -14,15 +14,11 @@ Because `break;` is inside the inner `for (i = 0; i < 16; i++)` loop, it
 only exits the marker check loop rather than the enclosing `while` loop.
 Although subsequent bgp_error() calls return early because conn->state is
 already BS_CLOSE, execution still falls through to bgp_rx_packet() on the
-corrupted frame:
-
-1. rx_messages / rx_bytes counters and MRT message dumps are still triggered
-   for the unsynchronized frame.
-2. If the corrupted frame has length >= 21 and type == 3 (PKT_NOTIFICATION),
-   bgp_rx_notification() does not check conn->state and parses the frame as
-   a real NOTIFICATION. With `disable after cease yes`, an unsynchronized
-   frame carrying Cease/Administrative Shutdown (6, 2) disables the BGP
-   protocol (`p->p.disabled = 1`).
+corrupted frame. If the corrupted frame has length >= 21 and type == 3
+(PKT_NOTIFICATION), bgp_rx_notification() does not check conn->state and
+parses the frame as a real NOTIFICATION. With `disable after cease yes`,
+an unsynchronized frame carrying Cease/Administrative Shutdown (6, 2)
+disables the BGP protocol (`p->p.disabled = 1`).
 
 Reproducer (no external dependencies)
 -------------------------------------
