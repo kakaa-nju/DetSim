@@ -18,6 +18,8 @@ constexpr size_t PROTO_CHANNELS_HEAD = 56;
 constexpr size_t PROTO_DISABLED      = 141;
 constexpr size_t PROTO_STATE         = 143;
 
+constexpr size_t BGP_GR_READY        = 386;
+constexpr size_t BGP_LLGR_READY      = 387;
 constexpr size_t BGP_GR_ACTIVE_NUM   = 388;
 constexpr size_t BGP_CONN_PTR        = 408;
 constexpr size_t BGP_OUT_CONN_BASE   = 416;
@@ -44,8 +46,9 @@ constexpr size_t CHAN_FILT_ROUTES    = 172;
 constexpr size_t CHAN_DISABLED       = 258;
 constexpr size_t CHAN_STATE          = 260;
 constexpr size_t CHAN_IN_TABLE       = 280;
-constexpr size_t BGP_CHAN_GR_ACTIVE  = 550;
-constexpr size_t BGP_CHAN_LOAD_STATE = 567;
+constexpr size_t BGP_CHAN_GR_ACTIVE   = 550;
+constexpr size_t BGP_CHAN_STALE_TIMER = 552;
+constexpr size_t BGP_CHAN_LOAD_STATE  = 567;
 
 constexpr size_t RTABLE_RT_COUNT     = 176;
 constexpr size_t RTABLE_PRUNE_STATE  = 332;
@@ -276,6 +279,12 @@ extern "C" uint64_t abstract_state(void) {
     h *= 1099511628211ULL;
   };
   for (int node = 0; node < NP; ++node) {
+    mix(static_cast<uint64_t>(node) + 1ULL);
+    const size_t tcp_cnt = ptmc_state.sock_states[node].tcp_connections().size();
+    const uint8_t tcp_bucket = tcp_cnt >= 2 ? 2 : static_cast<uint8_t>(tcp_cnt);
+    const uint64_t drop_mask = ptmc_state.running_state.net_drop_mask[node];
+    mix((static_cast<uint64_t>(tcp_bucket) << 32) ^ drop_mask);
+
     uint64_t list_addr = get_var_addr("proto_list");
     uint64_t bgp_proto_sym = get_var_addr("proto_bgp");
     if (!safe_ptr(list_addr) || !safe_ptr(bgp_proto_sym)) continue;
@@ -289,13 +298,66 @@ extern "C" uint64_t abstract_state(void) {
       uint64_t proto_cls = 0;
       if (read_val(node, p + bird_layout::PROTO_PROTO, proto_cls) &&
           proto_cls == bgp_proto_sym) {
-        uint8_t pst = 0, out_st = 0, in_st = 0, gr_num = 0;
+        uint8_t pst = 0, out_st = 0, in_st = 0, gr_rdy = 0, llgr_rdy = 0, gr_num = 0;
         read_val(node, p + bird_layout::PROTO_STATE, pst);
         read_val(node, p + bird_layout::BGP_OUT_CONN_STATE, out_st);
         read_val(node, p + bird_layout::BGP_IN_CONN_STATE, in_st);
+        read_val(node, p + bird_layout::BGP_GR_READY, gr_rdy);
+        read_val(node, p + bird_layout::BGP_LLGR_READY, llgr_rdy);
         read_val(node, p + bird_layout::BGP_GR_ACTIVE_NUM, gr_num);
-        mix(((uint64_t)pst << 24) | ((uint64_t)out_st << 16) |
-            ((uint64_t)in_st << 8) | gr_num);
+
+        uint8_t gr_timer_armed = 0;
+        uint64_t gr_timer = 0;
+        if (read_val(node, p + bird_layout::BGP_GR_TIMER_PTR, gr_timer) && safe_ptr(gr_timer)) {
+          int64_t expires = 0;
+          if (read_val(node, gr_timer + bird_layout::TIMER_EXPIRES, expires) && expires != 0)
+            gr_timer_armed = 1;
+        }
+
+        uint64_t proto_word =
+            ((uint64_t)pst << 48) |
+            ((uint64_t)out_st << 40) |
+            ((uint64_t)in_st << 32) |
+            ((uint64_t)(gr_rdy ? 1 : 0) << 24) |
+            ((uint64_t)(llgr_rdy ? 1 : 0) << 16) |
+            ((uint64_t)gr_num << 8) |
+            (uint64_t)gr_timer_armed;
+        mix(proto_word);
+
+        uint64_t ch = 0;
+        if (read_val(node, p + bird_layout::PROTO_CHANNELS_HEAD, ch)) {
+          int ch_hops = 0;
+          while (safe_ptr(ch) && ch_hops++ < 16) {
+            uint64_t ch_next = 0;
+            if (!read_val(node, ch + bird_layout::CHAN_NEXT, ch_next)) break;
+            if (!safe_ptr(ch_next)) break;
+
+            uint8_t disabled = 0, ch_state = 0, gr_active = 0, load_state = 0;
+            read_val(node, ch + bird_layout::CHAN_DISABLED, disabled);
+            read_val(node, ch + bird_layout::CHAN_STATE, ch_state);
+            read_val(node, ch + bird_layout::BGP_CHAN_GR_ACTIVE, gr_active);
+            read_val(node, ch + bird_layout::BGP_CHAN_LOAD_STATE, load_state);
+
+            uint8_t stale_timer_armed = 0;
+            uint64_t stale_timer = 0;
+            if (read_val(node, ch + bird_layout::BGP_CHAN_STALE_TIMER, stale_timer) &&
+                safe_ptr(stale_timer)) {
+              int64_t st_exp = 0;
+              if (read_val(node, stale_timer + bird_layout::TIMER_EXPIRES, st_exp) && st_exp != 0)
+                stale_timer_armed = 1;
+            }
+
+            uint64_t chan_word =
+                ((uint64_t)(disabled ? 1 : 0) << 32) |
+                ((uint64_t)ch_state << 24) |
+                ((uint64_t)gr_active << 16) |
+                ((uint64_t)load_state << 8) |
+                (uint64_t)stale_timer_armed;
+            mix(chan_word);
+
+            ch = ch_next;
+          }
+        }
       }
       p = next;
     }

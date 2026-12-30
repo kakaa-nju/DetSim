@@ -302,8 +302,10 @@ bool complete_pending_syscall(int node, pid_t physical_tid, syscall_info& info)
                 pending.args[1], pending.args[2], pending.args[3]);
             if (materialized < 0)
                 info.rval = static_cast<uintptr_t>(materialized);
-            else if (materialized != pending.result)
-                throw std::runtime_error("pselect6 readiness changed before completion");
+            else if (materialized == 0)
+                throw std::runtime_error("pselect6 readiness vanished before completion");
+            else
+                info.rval = static_cast<uintptr_t>(materialized);
         }
         if (pending.nr == SYS_poll) {
             struct CursorGuard {
@@ -317,8 +319,10 @@ bool complete_pending_syscall(int node, pid_t physical_tid, syscall_info& info)
                 const long materialized = emu_poll(fds, count, 0);
                 if (materialized < 0)
                     info.rval = static_cast<uintptr_t>(materialized);
-                else if (materialized != pending.result)
-                    throw std::runtime_error("poll readiness changed before completion");
+                else if (materialized == 0)
+                    throw std::runtime_error("poll readiness vanished before completion");
+                else
+                    info.rval = static_cast<uintptr_t>(materialized);
             } else if (pending.result == 0) {
                 const long cleared = emu_poll_clear(fds, count);
                 if (cleared < 0) info.rval = static_cast<uintptr_t>(cleared);

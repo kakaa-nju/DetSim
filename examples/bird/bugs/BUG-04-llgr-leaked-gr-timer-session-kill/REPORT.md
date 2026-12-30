@@ -47,7 +47,20 @@ Suppose `gr_time > llgr stale_time` (e.g., `graceful restart time 4; long lived 
 
 ## Reproduction
 
-### 1. Deterministic DetSim Reproduction
+### 1. Automated Discovery in DetSim (`guided` Novelty Search)
+Using a warm-start prefix (`init_bug04.cmds`, stopping at Session 1 `BS_ESTABLISHED`), a generic stateless RFC 4724/9494 reactive peer (`../../clients/bgp_peer_bug04_hunt.c`, zero hardcoded disconnects or bug delays), bounded DetSim `CrashRestart` (`FaultBudget: 2`, `max_crashes: 2` on Node 1), DetSim's native `poll()` virtual-clock `Timeout` transitions, and an informative `abstract_state()` encoding `proto_state`, `outgoing_conn.state`, `incoming_conn.state`, `gr_ready`, `llgr_ready`, `gr_active_num`, `gr_timer_armed`, per-channel `channel_state`, `gr_active`, `stale_timer_armed`, `load_state`, and TCP connection count:
+```bash
+./hunt_detsim.sh
+```
+Observed output (~9.6s wall time):
+```text
+[check_bird] VIOLATION P5 (leaked_gr_timer_on_established) node=0 proto_state=PS_UP gr_active_num=0 gr_timer->expires=5001000 (must be 0)
+User check failed at sys_state f2b2b6798b5d0fb4!
+GUIDED_RESULT {"max_depth":100,"max_states":5000,"status":"violation","steps":6346,"unique_abstract":59,"unique_states":3808,"violation":true}
+SEARCH_WORK {"transitions":6346}
+```
+
+### 2. Deterministic DetSim Reproduction
 ```bash
 ./repro_detsim.sh
 ```

@@ -1,0 +1,29 @@
+{
+  "Loglevel": 3,
+  "Nodes": 2,
+  "Tracee": [
+    ["../../bird/bird", "-f", "-s", "none", "-I", "eth0:192.168.0.1/24", "-c", "/n0.conf"],
+    ["../../clients/bgp_peer_bug04_hunt"]
+  ],
+  "Addr": ["192.168.0.1", "192.168.0.2"],
+  "WorkingDir": "/",
+  "FSMap": [
+    { "Host": "./fs_root_hunt", "Target": "/" }
+  ],
+  "UserCheck": "../../plugins/check_bird_np2.so",
+  "AbstractState": "../../plugins/check_bird_np2.so",
+  "FaultBudget": 2,
+  "CrashRestart": {
+    "enabled": true,
+    "clean": true,
+    "power_loss": false,
+    "nodes": [1],
+    "max_crashes": 2,
+    "restart_delay_ms": 0
+  },
+  "Search": {
+    "por": "ample",
+    "macro_step": true,
+    "macro_step_limit": 64
+  }
+}
