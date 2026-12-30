@@ -1,0 +1,96 @@
+To: bird-users@network.cz
+Subject: [PATCH] BGP: Stop processing packet after invalid marker error
+
+Hi BIRD maintainers,
+
+While reviewing BGP packet framing in proto/bgp/packets.c (master
+7372d1f27c4d, BIRD 2.20.0+), I noticed a control-flow bug in bgp_rx()
+(introduced in 3fdbafb6f4):
+
+  while (end >= pkt_start + BGP_HEADER_LENGTH)
+    {
+      if ((conn->state == BS_CLOSE) || (conn->sk != sk))
+        return 0;
+      for(i=0; i<16; i++)
+        if (pkt_start[i] != 0xff)
+          {
+            bgp_error(conn, 1, 1, NULL, 0);
+            break;
+          }
+      len = get_u16(pkt_start+16);
+      ...
+      bgp_rx_packet(conn, pkt_start, len);
+      pkt_start += len;
+    }
+
+When a received BGP frame fails the 16-byte marker check (any byte != 0xff),
+bgp_error(conn, 1, 1, NULL, 0) sets conn->state = BS_CLOSE and schedules
+NOTIFICATION (1, 1) "Connection Not Synchronized" (RFC 4271 Section 6.1),
+but `break;` only exits the inner `for (i = 0; i < 16; i++)` loop.
+
+Execution falls straight through to the length check and bgp_rx_packet() on
+the corrupted frame:
+- If length >= 21 and type == 3 (PKT_NOTIFICATION, e.g. Cease 6.2),
+  bgp_rx_notification() does not check conn->state and parses the corrupted
+  frame as a real NOTIFICATION. With `disable after cease yes`, this
+  permanently disables the BGP protocol (`Disabled after Cease notification`).
+- If length is invalid or type is OPEN/UPDATE/KEEPALIVE/ROUTE_REFRESH,
+  bgp_error() is called a second time and overwrites NOTIFICATION (1, 1)
+  with (1, 2) or (5, 0).
+
+(Security assessment per SECURITY.md: not listed in doc/nonbugs.md and does
+not grant privileges beyond a configured BGP peer, so reporting here on
+bird-users@network.cz.)
+
+Reproducer (BIRD 2.20.0+ master 7372d1f27c4d, Python 3 stdlib only):
+
+  # bird.conf
+  router id 1.1.1.1;
+  log "/tmp/bird-marker.log" all;
+  protocol device {}
+  protocol bgp b1 {
+    debug all;
+    local 127.0.0.1 port 11791 as 65001;
+    neighbor 127.0.0.2 port 11792 as 65002;
+    strict bind yes;
+    multihop 2;
+    passive yes;
+    disable after cease yes;
+    ipv4 { import all; export all; };
+  }
+
+  # peer.py
+  import socket, struct, time
+  def bgp_msg(mtype, body=b""):
+      return b"\xff" * 16 + struct.pack("!HB", 19 + len(body), mtype) + body
+  s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+  s.bind(("127.0.0.2", 0))
+  s.connect(("127.0.0.1", 11791))
+  s.recv(4096)
+  s.sendall(bgp_msg(1, struct.pack("!BHH4sB", 4, 65002, 30,
+                                   socket.inet_aton("2.2.2.2"), 0)))
+  s.recv(4096)
+  s.sendall(bgp_msg(4))
+  time.sleep(0.3)
+  # Invalid marker (0x00 in byte 0), len=21, type=3 (NOTIFICATION), Cease 6.2
+  s.sendall(b"\x00" + b"\xff" * 15 + struct.pack("!HBBB", 21, 3, 6, 2))
+  time.sleep(0.3)
+  s.close()
+
+Before fix:
+  <RMT> b1: Received: Administrative shutdown
+  <INFO> b1: Disabled after Cease notification
+  show protocols: b1  BGP  ---  down  ...  BGP Error: Connection not synchronized
+
+After fix (return 0; after bgp_error(conn, 1, 1, NULL, 0)):
+  <TRACE> b1: Sending NOTIFICATION(code=1.1)
+  show protocols: b1  BGP  ---  start ...  Idle  BGP Error: Connection not synchronized
+
+Patch is attached (0001-BGP-Stop-processing-packet-after-invalid-marker-erro.patch)
+and also available at:
+  Repository: https://github.com/kakaa-nju/bird
+  Branch:     fix/bgp-rx-marker-break
+  Commit:     86b6bc0cf
+
+Best regards,
+JingboZhai

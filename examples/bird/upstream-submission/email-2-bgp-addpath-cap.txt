@@ -1,0 +1,108 @@
+To: bird-users@network.cz
+Subject: [PATCH] BGP: Ignore ADD-PATH capability on unknown send/receive value
+
+Hi BIRD maintainers,
+
+While reviewing BGP capability parsing in proto/bgp/packets.c (master
+7372d1f27c4d, BIRD 2.20.0+), I noticed a control-flow bug in
+bgp_read_capabilities() case 69 (ADD-PATH, RFC 7911, introduced in
+d15b0b0a1b):
+
+  for (i = 0; i < cl; i += 4)
+  {
+    byte val = pos[2+i+3];
+    if (!val || (val > BGP_ADD_PATH_FULL))
+    {
+      log(L_WARN "%s: Got ADD-PATH capability with unknown value %u, ignoring",
+          p->p.name, val);
+      break;
+    }
+  }
+
+  for (i = 0; i < cl; i += 4)
+  {
+    af = get_af3(pos+2+i);
+    ac = bgp_get_af_caps(&caps, af);
+    ac->add_path = pos[2+i+3];
+  }
+  break;
+
+When an ADD-PATH capability contains an unknown Send/Receive value (0 or > 3,
+e.g. 0xff), BIRD logs that it is ignoring the capability, but `break;` only
+exits the validation `for` loop rather than `case 69`. Execution falls
+through into the second `for` loop and stores the invalid byte into
+`ac->add_path`.
+
+Because bgp_conn_enter_established_state() checks `(rem->add_path & BGP_ADD_PATH_RX)`
+and `(rem->add_path & BGP_ADD_PATH_TX)`, any unknown value with bit 0 or 1
+set silently enables ADD-PATH RX/TX despite the warning, violating RFC 7911
+Section 4 and causing NLRI framing mismatches (4-byte Path IDs transmitted on
+a session where ADD-PATH should have been ignored).
+
+(Security assessment per SECURITY.md: not listed in doc/nonbugs.md and does
+not grant privileges beyond a configured BGP peer, so reporting here on
+bird-users@network.cz.)
+
+Reproducer (BIRD 2.20.0+ master 7372d1f27c4d, Python 3 stdlib only):
+
+  # bird.conf
+  router id 1.1.1.1;
+  log "/tmp/bird-addpath.log" all;
+  protocol device {}
+  protocol static { ipv4; route 10.1.0.0/24 blackhole; }
+  protocol bgp b1 {
+    debug all;
+    local 127.0.0.1 port 11795 as 65001;
+    neighbor 127.0.0.2 port 11796 as 65002;
+    strict bind yes;
+    multihop 2;
+    passive yes;
+    ipv4 { add paths on; import all; export all; };
+  }
+
+  # peer.py
+  import socket, struct, time
+  def bgp_msg(mtype, body=b""):
+      return b"\xff" * 16 + struct.pack("!HB", 19 + len(body), mtype) + body
+  s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+  s.bind(("127.0.0.2", 0))
+  s.connect(("127.0.0.1", 11795))
+  s.recv(4096)
+  caps = struct.pack("!BBHBB", 1, 4, 1, 0, 1) + struct.pack("!BBHBB", 69, 4, 1, 1, 0xFF)
+  opt = struct.pack("!BB", 2, len(caps)) + caps
+  s.sendall(bgp_msg(1, struct.pack("!BHH4sB", 4, 65002, 30,
+                                   socket.inet_aton("2.2.2.2"), len(opt)) + opt))
+  s.recv(4096)
+  s.sendall(bgp_msg(4))
+  time.sleep(0.4)
+  data = s.recv(4096)
+  s.close()
+  i = 0
+  while i + 19 <= len(data):
+      plen, ptype = struct.unpack("!HB", data[i+16:i+19])
+      if ptype == 2 and plen > 23:
+          wlen = struct.unpack("!H", data[i+19:i+21])[0]
+          alen = struct.unpack("!H", data[i+21+wlen:i+23+wlen])[0]
+          nlri = data[i+23+wlen+alen:i+plen]
+          print("UPDATE NLRI len=", len(nlri), "hex=", nlri.hex())
+          break
+      i += plen
+
+Before fix:
+  <WARN> b1: Got ADD-PATH capability with unknown value 255, ignoring
+  <TRACE> b1: BGP session established
+  ac->add_path == 255 (ADD-PATH TX/RX enabled despite warning; 8-byte NLRI with Path ID)
+
+After fix:
+  <WARN> b1: Got ADD-PATH capability with unknown value 255, ignoring
+  <TRACE> b1: BGP session established
+  UPDATE NLRI len=4 hex=180a0100 (standard 4-byte NLRI, ADD-PATH properly ignored)
+
+Patch is attached (0002-BGP-Ignore-ADD-PATH-capability-on-unknown-send-recei.patch)
+and also available at:
+  Repository: https://github.com/kakaa-nju/bird
+  Branch:     fix/bgp-addpath-cap-break
+  Commit:     8b90bb3a6
+
+Best regards,
+JingboZhai
