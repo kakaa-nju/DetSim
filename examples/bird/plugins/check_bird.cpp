@@ -46,15 +46,27 @@ constexpr size_t CHAN_FILT_ROUTES    = 172;
 constexpr size_t CHAN_DISABLED       = 258;
 constexpr size_t CHAN_STATE          = 260;
 constexpr size_t CHAN_IN_TABLE       = 280;
+constexpr size_t CHAN_RELOAD_EVENT   = 288;
+constexpr size_t CHAN_ROA_SUBS_HEAD  = 360;
 constexpr size_t BGP_CHAN_GR_ACTIVE   = 550;
 constexpr size_t BGP_CHAN_STALE_TIMER = 552;
 constexpr size_t BGP_CHAN_LOAD_STATE  = 567;
+
+constexpr size_t EVENT_HOOK          = 24;
+constexpr size_t EVENT_DATA          = 32;
+constexpr size_t EVENT_NODE_NEXT     = 40;
+
+constexpr size_t RPKI_CACHE_PTR      = 304;
+constexpr size_t RPKI_CACHE_STATE    = 24;
+constexpr size_t RPKI_CACHE_SERIAL   = 36;
 
 constexpr size_t RTABLE_RT_COUNT     = 176;
 constexpr size_t RTABLE_PRUNE_STATE  = 332;
 
 constexpr uint8_t BS_ESTABLISHED     = 5;
+constexpr uint8_t CS_START           = 1;
 constexpr uint8_t CS_UP              = 2;
+constexpr uint8_t CS_FLUSHING        = 3;
 constexpr uint8_t BFS_NONE           = 0;
 } // namespace bird_layout
 
@@ -241,6 +253,79 @@ static int check_no_leaked_gr_timer(int node, uint64_t bp) {
   return 0;
 }
 
+// P6: A BGP channel paused in Graceful Restart (CS_START) must NOT have an active
+//     reload_event scheduled (triggered by stale RPKI ROA subscription not unsubscribed
+//     on CS_UP -> CS_START). Furthermore, global_work_list must never contain a queued
+//     channel_reload_loop event whose channel has c->in_table == NULL (imminent SIGSEGV).
+static int check_no_paused_channel_roa_reload(int node, uint64_t bp) {
+  uint64_t ch = 0;
+  if (!read_val(node, bp + bird_layout::PROTO_CHANNELS_HEAD, ch)) return 0;
+
+  int hops = 0;
+  while (safe_ptr(ch) && hops++ < 16) {
+    uint64_t next = 0;
+    if (!read_val(node, ch + bird_layout::CHAN_NEXT, next)) break;
+    if (!safe_ptr(next)) break;
+
+    uint8_t ch_state = 0;
+    uint64_t rel_ev = 0;
+    read_val(node, ch + bird_layout::CHAN_STATE, ch_state);
+    read_val(node, ch + bird_layout::CHAN_RELOAD_EVENT, rel_ev);
+
+    if (ch_state == bird_layout::CS_START && safe_ptr(rel_ev)) {
+      uint64_t ev_next = 0;
+      if (read_val(node, rel_ev + bird_layout::EVENT_NODE_NEXT, ev_next) && ev_next != 0) {
+        fprintf(stderr,
+                "[check_bird] VIOLATION P6 (roa_reload_scheduled_during_gr_cs_start) node=%d "
+                "ch=0x%lx ch_state=CS_START reload_event=0x%lx is active on global_work_list\n",
+                node, (unsigned long)ch, (unsigned long)rel_ev);
+        return 1;
+      }
+      uint64_t roa_head = 0;
+      if (read_val(node, ch + bird_layout::CHAN_ROA_SUBS_HEAD, roa_head) &&
+          safe_ptr(roa_head) && roa_head != (ch + bird_layout::CHAN_ROA_SUBS_HEAD + 8)) {
+        fprintf(stderr,
+                "[check_bird] VIOLATION P6 (stale_roa_subscription_during_gr_cs_start) node=%d "
+                "ch=0x%lx ch_state=CS_START roa_subscriptions.head=0x%lx (not unsubscribed on GR)\n",
+                node, (unsigned long)ch, (unsigned long)roa_head);
+        return 1;
+      }
+    }
+    ch = next;
+  }
+
+  // P6b: scan global_work_list for any channel_reload_loop event with c->in_table == NULL
+  uint64_t wl_addr = get_var_addr("global_work_list");
+  uint64_t crl_addr = get_var_addr("channel_reload_loop");
+  if (safe_ptr(wl_addr) && crl_addr != 0) {
+    uint64_t n = 0;
+    if (read_val(node, wl_addr, n)) {
+      int whops = 0;
+      while (safe_ptr(n) && whops++ < 32) {
+        uint64_t n_next = 0;
+        if (!read_val(node, n + 0, n_next)) break;
+        if (!safe_ptr(n_next)) break;
+        // node n is at offset EVENT_NODE_NEXT (40) inside struct event
+        uint64_t ev = n - bird_layout::EVENT_NODE_NEXT;
+        uint64_t hook = 0, data = 0;
+        if (read_val(node, ev + bird_layout::EVENT_HOOK, hook) && hook == crl_addr &&
+            read_val(node, ev + bird_layout::EVENT_DATA, data) && safe_ptr(data)) {
+          uint64_t in_tbl = 0;
+          if (read_val(node, data + bird_layout::CHAN_IN_TABLE, in_tbl) && in_tbl == 0) {
+            fprintf(stderr,
+                    "[check_bird] VIOLATION P6b (dangling_reload_event_null_in_table_sigsegv_imminent) "
+                    "node=%d ev=0x%lx ch=0x%lx in_table=NULL\n",
+                    node, (unsigned long)ev, (unsigned long)data);
+            return 1;
+          }
+        }
+        n = n_next;
+      }
+    }
+  }
+  return 0;
+}
+
 extern "C" int check(void) {
   int result = 0;
   for (int node = 0; node < NP; ++node) {
@@ -265,6 +350,7 @@ extern "C" int check(void) {
         result |= check_valid_addpath_caps(node, p);
         result |= check_marker_error_integrity(node, p);
         result |= check_no_leaked_gr_timer(node, p);
+        result |= check_no_paused_channel_roa_reload(node, p);
       }
       p = next;
     }
@@ -296,6 +382,19 @@ extern "C" uint64_t abstract_state(void) {
       if (!read_val(node, p + bird_layout::PROTO_NEXT, next)) break;
       if (!safe_ptr(next)) break;
       uint64_t proto_cls = 0;
+      uint64_t rpki_proto_sym = get_var_addr("proto_rpki");
+      if (read_val(node, p + bird_layout::PROTO_PROTO, proto_cls) &&
+          safe_ptr(rpki_proto_sym) && proto_cls == rpki_proto_sym) {
+        uint8_t pst = 0;
+        read_val(node, p + bird_layout::PROTO_STATE, pst);
+        uint64_t cache_ptr = 0;
+        uint32_t cstate = 0, cserial = 0;
+        if (read_val(node, p + bird_layout::RPKI_CACHE_PTR, cache_ptr) && safe_ptr(cache_ptr)) {
+          read_val(node, cache_ptr + bird_layout::RPKI_CACHE_STATE, cstate);
+          read_val(node, cache_ptr + bird_layout::RPKI_CACHE_SERIAL, cserial);
+        }
+        mix(0x52504b49ULL ^ ((uint64_t)pst << 40) ^ ((uint64_t)cstate << 32) ^ (uint64_t)cserial);
+      }
       if (read_val(node, p + bird_layout::PROTO_PROTO, proto_cls) &&
           proto_cls == bgp_proto_sym) {
         uint8_t pst = 0, out_st = 0, in_st = 0, gr_rdy = 0, llgr_rdy = 0, gr_num = 0;
