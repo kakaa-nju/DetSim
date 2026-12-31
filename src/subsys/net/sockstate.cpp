@@ -457,6 +457,8 @@ int SockState::do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen)
   new_sock.keep_idle = listener->keep_idle;
   new_sock.keep_interval = listener->keep_interval;
   new_sock.keep_count = listener->keep_count;
+  new_sock.rcvbuf = listener->rcvbuf;
+  new_sock.sndbuf = listener->sndbuf;
 
   new_sock.local_addr = pending.peer_addr;
 
@@ -528,6 +530,20 @@ ssize_t SockState::do_send(int fd, const void *buf, size_t len, int flags)
   return do_send_buffer(fd, data);
 }
 
+static size_t tcp_buffered_bytes(const TcpConnection &conn)
+{
+  size_t total = 0;
+  for (const auto &chunk : conn.recv_buffer)
+    total += chunk.size();
+  return total;
+}
+
+static size_t tcp_peer_capacity(const Socket &local_sock, const Socket &remote_sock)
+{
+  int eff = std::min(local_sock.sndbuf, remote_sock.rcvbuf);
+  return eff > 0 ? static_cast<size_t>(eff) : 1;
+}
+
 ssize_t SockState::do_send_buffer(int fd, const std::string &data)
 {
   const Socket *sock = get_socket(fd);
@@ -576,8 +592,21 @@ ssize_t SockState::do_send_buffer(int fd, const std::string &data)
                       fd, len, ptmc_state.cursor, pid);
             return len;
           }
-          if (!data.empty() && !remote_sock.shut_rd)
-            conn_it->second.recv_buffer.push_back(data);
+          if (!data.empty() && !remote_sock.shut_rd) {
+            const size_t used = tcp_buffered_bytes(conn_it->second);
+            const size_t cap = tcp_peer_capacity(*sock, remote_sock);
+            if (used >= cap) {
+              LOG_TRACE("send(fd=%d, len=%zu) -> EAGAIN (peer buf %zu/%zu)",
+                        fd, len, used, cap);
+              return -EAGAIN;
+            }
+            const size_t to_send = std::min(len, cap - used);
+            conn_it->second.recv_buffer.push_back(
+                to_send == len ? data : data.substr(0, to_send));
+            LOG_TRACE("send(fd=%d, len=%zu) -> peer fd=%d in process %d (sent=%zu)",
+                      fd, len, kv.first, pid, to_send);
+            return static_cast<ssize_t>(to_send);
+          }
           LOG_TRACE("send(fd=%d, len=%zu) -> peer fd=%d in process %d", fd, len,
                     kv.first, pid);
           return len;
@@ -599,7 +628,19 @@ ssize_t SockState::do_send_buffer(int fd, const std::string &data)
           established_it->second.peer_addr.sin_addr.s_addr == sock->peer_addr.sin_addr.s_addr &&
           established_it->second.peer_addr.sin_port == sock->peer_addr.sin_port)
       {
-        if (!data.empty()) established_it->second.recv_buffer.push_back(data);
+        if (!data.empty()) {
+          const size_t used = tcp_buffered_bytes(established_it->second);
+          const size_t cap = tcp_peer_capacity(*sock, remote_sock);
+          if (used >= cap) {
+            LOG_TRACE("send(fd=%d, len=%zu) -> EAGAIN (pending peer buf %zu/%zu)",
+                      fd, len, used, cap);
+            return -EAGAIN;
+          }
+          const size_t to_send = std::min(len, cap - used);
+          established_it->second.recv_buffer.push_back(
+              to_send == len ? data : data.substr(0, to_send));
+          return static_cast<ssize_t>(to_send);
+        }
         LOG_TRACE(
             "send(fd=%d, len=%zu) -> pending connection on listener fd=%d "
             "in process %d",
@@ -1480,7 +1521,47 @@ uint32_t SockState::ready_events(int fd, const FileSystemState& fs) const
         if (!queue.empty() || socket->shut_rd) ready |= EPOLLIN;
         if (peer_eof || socket->shut_rd) ready |= EPOLLRDHUP;
         if ((peer_eof || socket->shut_rd) && socket->shut_wr) ready |= EPOLLHUP;
-        ready |= EPOLLOUT;
+        bool writable = true;
+        if (!socket->shut_wr) {
+          const uint64_t our_key =
+              (static_cast<uint64_t>(socket->local_addr.sin_addr.s_addr) << 32) |
+              socket->local_addr.sin_port;
+          for (int pid = 0; pid < NP && writable; ++pid) {
+            const SockState &remote_state = ptmc_state.sock_states[pid];
+            for (const auto &kv : remote_state.sockets_) {
+              const Socket &remote_sock = kv.second;
+              if (remote_sock.connected) {
+                uint32_t effective_addr = remote_sock.local_addr.sin_addr.s_addr;
+                if (effective_addr == INADDR_ANY) {
+                  struct in_addr config_addr;
+                  if (inet_pton(AF_INET, ptmc_state.addrs[pid].c_str(), &config_addr) == 1)
+                    effective_addr = config_addr.s_addr;
+                }
+                if (effective_addr == socket->peer_addr.sin_addr.s_addr &&
+                    remote_sock.local_addr.sin_port == socket->peer_addr.sin_port &&
+                    remote_sock.peer_addr.sin_addr.s_addr == socket->local_addr.sin_addr.s_addr &&
+                    remote_sock.peer_addr.sin_port == socket->local_addr.sin_port) {
+                  auto conn_it = remote_state.tcp_connections_.find(kv.first);
+                  if (conn_it != remote_state.tcp_connections_.end() && !remote_sock.shut_rd) {
+                    if (tcp_buffered_bytes(conn_it->second) >= tcp_peer_capacity(*socket, remote_sock))
+                      writable = false;
+                  }
+                  break;
+                }
+              } else if (remote_sock.listening) {
+                auto est_it = remote_sock.established_connections.find(our_key);
+                if (est_it != remote_sock.established_connections.end() &&
+                    est_it->second.peer_addr.sin_addr.s_addr == socket->peer_addr.sin_addr.s_addr &&
+                    est_it->second.peer_addr.sin_port == socket->peer_addr.sin_port) {
+                  if (tcp_buffered_bytes(est_it->second) >= tcp_peer_capacity(*socket, remote_sock))
+                    writable = false;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (writable) ready |= EPOLLOUT;
       }
     }
   } else if (const auto* event = fs.get_eventfd(fd)) {

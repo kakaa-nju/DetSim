@@ -108,6 +108,8 @@ static bool io_retry_ready(const FdManager& manager, const FileSystemState& fs,
     return descriptor->second < 0 || !pipe->second.buffer.empty() || pipe->second.write_closed;
   }
   if (manager.get_fd_type(fd) != FdType::SOCKET) return true;
+  if (call.nr == SYS_write)
+    return network.ready_events(fd, fs) & (EPOLLOUT | EPOLLERR | EPOLLHUP);
   return network.ready_events(fd, fs) & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP);
 }
 

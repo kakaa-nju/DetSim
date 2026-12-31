@@ -63,6 +63,21 @@ Full `gdb` log: [`vanilla_hang_gdb.log`](vanilla_hang_gdb.log).
 
 ---
 
+## Automated Independent DetSim Discovery (`NP=2`, Cold Start, Zero `UserCheck` Plugin)
+
+Run [`hunt_detsim.sh`](hunt_detsim.sh) (Node 0 = BIRD 2.x with `protocol rpki`, Node 1 = standard minimal RFC 8210 `rpki_rtr_server`, `NetworkFault.tcp_write_eagain: true`, `FaultBudget: 1`, `Search.step_timeout_ms: 250`, no `UserCheck` plugin and no warm-start script):
+
+```text
+[watchdog] Guest spin/infinite loop detected on node 0 (pid=2047225, rip=0x5555555d838a) after 250 ms without syscall
+Guest spin/infinite loop detected on node 0 at sys_state 38a7ea906da5a7a6!
+PCT_RESULT {"bug_depth":2,"depth":150,"interrupted":false,"runs":10,"seed":1,"steps":406,"unique_abstract":56,"unique_states":402,"violation":true}
+[hunt_detsim] Resolved watchdog RIP (offset 0x8438a):
+rpki_fire_tx
+proto/rpki/packets.c:1130
+```
+
+---
+
 ## Suggested Minimal Upstream Fix
 
 In `proto/rpki/packets.c`, `sk_write_noflush()` has already flushed the TX buffer before calling `tx_hook` (and `rpki` does not queue additional packets in `tx_hook`). Either guard `rpki_fire_tx()` with `if (!bytes_to_send) return 0;` or make `rpki_tx_hook()` a no-op / remove the `while (rpki_fire_tx(cache) > 0)` loop.

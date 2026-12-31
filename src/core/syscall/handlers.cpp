@@ -15,6 +15,7 @@
 #include "pending_io.h"
 #include "sync/futexstate.h"
 #include "fs/fsstate.h"
+#include "search/search_config.h"
 #include "net/sockstate.h"
 #include "net/emu.h"
 #include <sys/syscall.h>
@@ -89,9 +90,33 @@ int handle(pid_t pid, syscall_info &info) {
     }
 }
 
+static bool maybe_choose_tcp_write_eagain(int fd, size_t count, int send_flags) {
+    const auto &scfg = detsim::search::search_config();
+    if (!scfg.net_fault.tcp_write_eagain || count == 0 || ptmc_state.n_choose != 0)
+        return false;
+    if (scfg.fault_budget >= 0 &&
+        ptmc_state.running_state.faults_used >= static_cast<uint32_t>(scfg.fault_budget))
+        return false;
+    const auto &fm = ptmc_state.fd_managers[ptmc_state.cursor];
+    if (!fm || !fm->is_allocated(fd) || fm->get_fd_type(fd) != FdType::SOCKET)
+        return false;
+    const bool nonblock = ((fm->get_status_flags(fd) & O_NONBLOCK) != 0) ||
+                          ((send_flags & MSG_DONTWAIT) != 0);
+    if (!nonblock) return false;
+    const Socket *sock = ptmc_state.sock_states[ptmc_state.cursor].get_socket(fd);
+    if (!sock || sock->type != SOCK_STREAM || !sock->connected || sock->shut_wr)
+        return false;
+    ptmc_state.n_choose = 2;
+    return ptmc_state.choose == 1;
+}
+
 int handle_sendto(pid_t pid, syscall_info &info) {
     if (auto chosen = emu_choose_result(pid, info))
         return finish_direct_call(pid, info, *chosen);
+    if (maybe_choose_tcp_write_eagain(static_cast<int>(info.args[0]),
+                                      static_cast<size_t>(info.args[2]),
+                                      static_cast<int>(info.args[3])))
+        return finish_direct_call(pid, info, -EAGAIN);
     long ret = emu_sendto(info.args[0], (void *)info.args[1], info.args[2],
                           info.args[3], (struct sockaddr *)info.args[4],
                           (socklen_t)info.args[5]);
@@ -378,6 +403,10 @@ int handle_write(pid_t pid, syscall_info &info) {
     long ret;
     if (auto chosen = emu_choose_result(pid, info))
         ret = *chosen;
+    else if (handlers::network::maybe_choose_tcp_write_eagain(
+                 static_cast<int>(info.args[0]),
+                 static_cast<size_t>(info.args[2]), 0))
+        return finish_direct_call(pid, info, -EAGAIN);
     else
         ret = emu_write(info.args[0], (const void *)info.args[1], info.args[2]);
     return finish_io_call(pid,info,ret);
