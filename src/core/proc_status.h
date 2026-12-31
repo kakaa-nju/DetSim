@@ -22,6 +22,7 @@ extern "C" {
 #define DIFSIGNALED  0x04   /* Process terminated by signal (uncaught)
 */
 #define DIFCRASHED   0x08   /* Special: crashed (SIGSEGV/SIGABRT) */
+#define DIFHUNG      0x10   /* Guest user-space spin / infinite loop detected */
 
 /* Extract exit status (valid if DIFEXITED) */
 #define DEXITSTATUS(status)   (((status) >> 8) & 0xff)
@@ -34,8 +35,9 @@ extern "C" {
 
 /* Check if status indicates process is dead (exited, signaled, or cra
 shed) */
-#define DISDEAD(status)       ((status) & (DIFEXITED | DIFSIGNALED | DIFCRASHED))
+#define DISDEAD(status)       ((status) & (DIFEXITED | DIFSIGNALED | DIFCRASHED | DIFHUNG))
 #define DISCRASHED(status)    ((status) & DIFCRASHED)
+#define DISHUNG(status)       ((status) & DIFHUNG)
 #define DISSIGNALED(status)   ((status) & DIFSIGNALED)
 #define DISEXITED(status)     ((status) & DIFEXITED)
 
@@ -67,6 +69,11 @@ static inline int dstatus_stop(int sig) {
  * Similar to stopped but marked as crashed */
 static inline int dstatus_crash(int sig) {
     return ((sig & 0xff) << 8) | DIFCRASHED;
+}
+
+/* Hung in user-space spin / infinite loop (stopped by watchdog) */
+static inline int dstatus_hung(void) {
+    return DIFHUNG;
 }
 
 /* Terminated by uncaught signal (not crash, not exit) */

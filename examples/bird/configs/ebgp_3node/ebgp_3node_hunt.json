@@ -1,0 +1,28 @@
+{
+  "Loglevel": 3,
+  "Nodes": 3,
+  "Tracee": [
+    ["../../bird/bird", "-f", "-s", "none", "-I", "eth0:192.168.0.1/24", "-c", "/n0.conf"],
+    ["../../bird/bird", "-f", "-s", "none", "-I", "eth0:192.168.0.2/24", "-c", "/n1.conf"],
+    ["../../bird/bird", "-f", "-s", "none", "-I", "eth0:192.168.0.3/24", "-c", "/n2.conf"]
+  ],
+  "Addr": ["192.168.0.1", "192.168.0.2", "192.168.0.3"],
+  "WorkingDir": "/",
+  "FSMap": [
+    { "Host": "./fs_root", "Target": "/" }
+  ],
+  "UserCheck": "../../plugins/check_bird_np3.so",
+  "AbstractState": "../../plugins/check_bird_np3.so",
+  "ChooseFunc": "../../plugins/choose_bird_np3.so",
+  "ChoosePoint": [
+    { "syscall": "clock_gettime", "outcomes": 4 }
+  ],
+  "ChoiceCallers": {
+    "clock_gettime": ["timeloop", "io_loop"]
+  },
+  "NetworkFault": {
+    "enabled": true,
+    "nodes": [0, 1]
+  },
+  "FaultBudget": 2
+}

@@ -1,0 +1,33 @@
+From ab75b489365cb12bfd2cbc520eb3bf7331351e6d Mon Sep 17 00:00:00 2001
+From: JingboZhai <jingbozhai@smail.nju.edu.cn>
+Date: Wed, 30 Dec 2026 20:00:18 +0800
+Subject: [PATCH] BGP: Ignore ADD-PATH capability on unknown send/receive value
+
+When an ADD-PATH capability contained an unknown send/receive value,
+the validation loop previously broke only out of the first loop and
+fell through into the second loop that applied the capability anyway.
+Skip applying the capability when validation fails.
+
+Target: patch
+Signed-off-by: JingboZhai <jingbozhai@smail.nju.edu.cn>
+---
+ proto/bgp/packets.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/proto/bgp/packets.c b/proto/bgp/packets.c
+index 5fac68053..a947c2242 100644
+--- a/proto/bgp/packets.c
++++ b/proto/bgp/packets.c
+@@ -623,6 +623,9 @@ bgp_read_capabilities(struct bgp_conn *conn, byte *pos, int len)
+ 	}
+       }
+ 
++      if (i < cl)
++	break;
++
+       for (i = 0; i < cl; i += 4)
+       {
+ 	af = get_af3(pos+2+i);
+-- 
+2.43.0
+

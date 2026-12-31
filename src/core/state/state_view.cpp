@@ -281,7 +281,7 @@ std::string StateView::inspect_json(size_t node) const {
     {"cwd",fs.cwd},{"registers_available",!live_},{"futex_available",!live_}};
   const int status = statuses_[node];
   result["lifecycle"] = DISEXITED(status) ? "exited" : DISCRASHED(status) ? "crashed" :
-      DISSIGNALED(status) ? "signaled" : (status & DIFSTOPPED) ? "stopped" : "running";
+      DISHUNG(status) ? "hung" : DISSIGNALED(status) ? "signaled" : (status & DIFSTOPPED) ? "stopped" : "running";
   result["exit_code"] = DISEXITED(status) ? Json(DEXITSTATUS(status)) : Json(nullptr);
   result["signal"] = (status & (DIFCRASHED | DIFSIGNALED | DIFSTOPPED)) ? Json(DSTOPSIG(status)) : Json(nullptr);
   result["creation_mask"] = fs.creation_mask();

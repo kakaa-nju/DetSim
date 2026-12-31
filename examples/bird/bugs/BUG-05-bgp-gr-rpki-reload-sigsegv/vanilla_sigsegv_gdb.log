@@ -1,0 +1,38 @@
+warning: File "/tmp/bird-vanilla-build/bird-gdb.py" auto-loading has been declined by your `auto-load safe-path' set to "$debugdir:$datadir/auto-load".
+To enable execution of this file add
+	add-auto-load-safe-path /tmp/bird-vanilla-build/bird-gdb.py
+line to your configuration file "/home/ubuntu/.config/gdb/gdbinit".
+To completely disable this security protection add
+	set auto-load safe-path /
+line to your configuration file "/home/ubuntu/.config/gdb/gdbinit".
+For more information about this security protection see the
+"Auto-loading safe path" section in the GDB manual.  E.g., run from the shell:
+	info "(gdb)Auto-loading safe path"
+
+This GDB supports auto-downloading debuginfo from the following URLs:
+  <https://debuginfod.ubuntu.com>
+Enable debuginfod for this session? (y or [n]) [answered N; input not from terminal]
+Debuginfod has been disabled.
+To make this setting permanent, add 'set debuginfod enabled off' to .gdbinit.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+2026-12-31 14:54:59.991 <INFO> Started
+2026-12-31 14:55:03.356 <BUG> Assertion 'c->channel_state == CS_UP' failed at nest/proto.c:780
+2026-12-31 14:55:03.356 <BUG> Assertion 'p->conn && (p->route_refresh || c->c.in_table)' failed at proto/bgp/bgp.c:2292
+2026-12-31 14:55:03.356 <BUG> Assertion 'c->channel_state == CS_UP' failed at nest/proto.c:517
+2026-12-31 14:55:03.356 <BUG> Assertion 'c->channel_state == CS_UP' failed at nest/rt-table.c:3315
+
+Program received signal SIGSEGV, Segmentation fault.
+fit_init (i=0x555555659348, f=0x30) at nest/rt-fib.c:520
+520	  for(h=0; h<f->hash_size; h++)
+#0  fit_init (i=0x555555659348, f=0x30) at nest/rt-fib.c:520
+#1  0x000055555558e383 in rt_reload_channel (c=0x555555659220) at nest/rt-table.c:3319
+#2  channel_reload_loop (ptr=0x555555659220) at nest/proto.c:532
+#3  0x0000555555565030 in ev_run (e=0x555555671d60) at lib/event.c:84
+#4  ev_run_list_limited (l=<optimized out>, limit=<optimized out>) at lib/event.c:185
+#5  io_loop () at sysdep/unix/io.c:2491
+#6  main (argc=<optimized out>, argv=<optimized out>) at sysdep/unix/main.c:1095
+#0  fit_init (i=0x555555659348, f=0x30) at nest/rt-fib.c:520
+520	  for(h=0; h<f->hash_size; h++)
+h = 0
+n = <optimized out>

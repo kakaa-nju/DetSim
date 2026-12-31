@@ -278,6 +278,13 @@ static std::vector<std::string> check_assertions(const sys_state& state, unsigne
    * produces (a check.c and no hand-written assertion strings).  So bail out
    * only when neither surface exists. */
   std::vector<std::string> failures;
+  for (int node = 0; node < NP; ++node) {
+    if (DISHUNG(state.status[node])) {
+      failures.push_back("Guest spin/infinite loop detected on node " +
+                         std::to_string(node));
+    }
+  }
+  if (!failures.empty()) return failures;
   if (ptmc_state.assertions.empty() && !detsim::user_plugin::has_check_inline())
     return failures;
 
@@ -922,6 +929,9 @@ TransitionResult state_transition(const sys_state &source_state,
       if (executed.nr == SYS_recvfrom)
         fault_taken = (ptmc_state.n_choose > 1 &&
                        transition_choice == ptmc_state.n_choose - 1);
+      else if (scfg.net_fault.tcp_write_eagain &&
+               (executed.nr == SYS_write || executed.nr == SYS_sendto))
+        fault_taken = (transition_choice > 0);
       else if (executed.nr >= 0 && executed.nr < 450 &&
                choose_many[executed.nr] > 0)
         fault_taken = (transition_choice > 0);

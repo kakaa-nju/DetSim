@@ -457,6 +457,8 @@ int SockState::do_accept(int fd, struct sockaddr *addr, socklen_t *addrlen)
   new_sock.keep_idle = listener->keep_idle;
   new_sock.keep_interval = listener->keep_interval;
   new_sock.keep_count = listener->keep_count;
+  new_sock.rcvbuf = listener->rcvbuf;
+  new_sock.sndbuf = listener->sndbuf;
 
   new_sock.local_addr = pending.peer_addr;
 
@@ -528,6 +530,20 @@ ssize_t SockState::do_send(int fd, const void *buf, size_t len, int flags)
   return do_send_buffer(fd, data);
 }
 
+static size_t tcp_buffered_bytes(const TcpConnection &conn)
+{
+  size_t total = 0;
+  for (const auto &chunk : conn.recv_buffer)
+    total += chunk.size();
+  return total;
+}
+
+static size_t tcp_peer_capacity(const Socket &local_sock, const Socket &remote_sock)
+{
+  int eff = std::min(local_sock.sndbuf, remote_sock.rcvbuf);
+  return eff > 0 ? static_cast<size_t>(eff) : 1;
+}
+
 ssize_t SockState::do_send_buffer(int fd, const std::string &data)
 {
   const Socket *sock = get_socket(fd);
@@ -576,8 +592,21 @@ ssize_t SockState::do_send_buffer(int fd, const std::string &data)
                       fd, len, ptmc_state.cursor, pid);
             return len;
           }
-          if (!data.empty() && !remote_sock.shut_rd)
-            conn_it->second.recv_buffer.push_back(data);
+          if (!data.empty() && !remote_sock.shut_rd) {
+            const size_t used = tcp_buffered_bytes(conn_it->second);
+            const size_t cap = tcp_peer_capacity(*sock, remote_sock);
+            if (used >= cap) {
+              LOG_TRACE("send(fd=%d, len=%zu) -> EAGAIN (peer buf %zu/%zu)",
+                        fd, len, used, cap);
+              return -EAGAIN;
+            }
+            const size_t to_send = std::min(len, cap - used);
+            conn_it->second.recv_buffer.push_back(
+                to_send == len ? data : data.substr(0, to_send));
+            LOG_TRACE("send(fd=%d, len=%zu) -> peer fd=%d in process %d (sent=%zu)",
+                      fd, len, kv.first, pid, to_send);
+            return static_cast<ssize_t>(to_send);
+          }
           LOG_TRACE("send(fd=%d, len=%zu) -> peer fd=%d in process %d", fd, len,
                     kv.first, pid);
           return len;
@@ -599,7 +628,19 @@ ssize_t SockState::do_send_buffer(int fd, const std::string &data)
           established_it->second.peer_addr.sin_addr.s_addr == sock->peer_addr.sin_addr.s_addr &&
           established_it->second.peer_addr.sin_port == sock->peer_addr.sin_port)
       {
-        if (!data.empty()) established_it->second.recv_buffer.push_back(data);
+        if (!data.empty()) {
+          const size_t used = tcp_buffered_bytes(established_it->second);
+          const size_t cap = tcp_peer_capacity(*sock, remote_sock);
+          if (used >= cap) {
+            LOG_TRACE("send(fd=%d, len=%zu) -> EAGAIN (pending peer buf %zu/%zu)",
+                      fd, len, used, cap);
+            return -EAGAIN;
+          }
+          const size_t to_send = std::min(len, cap - used);
+          established_it->second.recv_buffer.push_back(
+              to_send == len ? data : data.substr(0, to_send));
+          return static_cast<ssize_t>(to_send);
+        }
         LOG_TRACE(
             "send(fd=%d, len=%zu) -> pending connection on listener fd=%d "
             "in process %d",
@@ -1186,8 +1227,9 @@ void Socket::serialize(Archive &ar)
   ar(fd, domain, type, protocol, bound, local_family, local_port,
      local_addr_val, connected, listening, peer_family, peer_port,
      peer_addr_val, backlog, pending_connections, established_connections,
-     reuse_address, no_delay, keep_alive, keep_idle, keep_interval, keep_count,
-     shut_rd, shut_wr);
+     reuse_address, reuse_port, dont_route, broadcast, no_delay, keep_alive,
+     keep_idle, keep_interval, keep_count, ip_ttl, ip_tos, ip_minttl,
+     rcvbuf, sndbuf, shut_rd, shut_wr);
 
   local_addr.sin_family = local_family;
   local_addr.sin_port = local_port;
@@ -1479,7 +1521,47 @@ uint32_t SockState::ready_events(int fd, const FileSystemState& fs) const
         if (!queue.empty() || socket->shut_rd) ready |= EPOLLIN;
         if (peer_eof || socket->shut_rd) ready |= EPOLLRDHUP;
         if ((peer_eof || socket->shut_rd) && socket->shut_wr) ready |= EPOLLHUP;
-        ready |= EPOLLOUT;
+        bool writable = true;
+        if (!socket->shut_wr) {
+          const uint64_t our_key =
+              (static_cast<uint64_t>(socket->local_addr.sin_addr.s_addr) << 32) |
+              socket->local_addr.sin_port;
+          for (int pid = 0; pid < NP && writable; ++pid) {
+            const SockState &remote_state = ptmc_state.sock_states[pid];
+            for (const auto &kv : remote_state.sockets_) {
+              const Socket &remote_sock = kv.second;
+              if (remote_sock.connected) {
+                uint32_t effective_addr = remote_sock.local_addr.sin_addr.s_addr;
+                if (effective_addr == INADDR_ANY) {
+                  struct in_addr config_addr;
+                  if (inet_pton(AF_INET, ptmc_state.addrs[pid].c_str(), &config_addr) == 1)
+                    effective_addr = config_addr.s_addr;
+                }
+                if (effective_addr == socket->peer_addr.sin_addr.s_addr &&
+                    remote_sock.local_addr.sin_port == socket->peer_addr.sin_port &&
+                    remote_sock.peer_addr.sin_addr.s_addr == socket->local_addr.sin_addr.s_addr &&
+                    remote_sock.peer_addr.sin_port == socket->local_addr.sin_port) {
+                  auto conn_it = remote_state.tcp_connections_.find(kv.first);
+                  if (conn_it != remote_state.tcp_connections_.end() && !remote_sock.shut_rd) {
+                    if (tcp_buffered_bytes(conn_it->second) >= tcp_peer_capacity(*socket, remote_sock))
+                      writable = false;
+                  }
+                  break;
+                }
+              } else if (remote_sock.listening) {
+                auto est_it = remote_sock.established_connections.find(our_key);
+                if (est_it != remote_sock.established_connections.end() &&
+                    est_it->second.peer_addr.sin_addr.s_addr == socket->peer_addr.sin_addr.s_addr &&
+                    est_it->second.peer_addr.sin_port == socket->peer_addr.sin_port) {
+                  if (tcp_buffered_bytes(est_it->second) >= tcp_peer_capacity(*socket, remote_sock))
+                    writable = false;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (writable) ready |= EPOLLOUT;
       }
     }
   } else if (const auto* event = fs.get_eventfd(fd)) {
@@ -1636,9 +1718,27 @@ int emu_setsockopt(int sockfd, int level, int optname, const void *optval,
   Socket &socket = it->second;
   bool *setting = nullptr;
   int *numeric_setting = nullptr;
+  int minimum = 1;
   int maximum = 0;
   if (level == SOL_SOCKET && optname == SO_REUSEADDR) setting = &socket.reuse_address;
+  else if (level == SOL_SOCKET && optname == SO_REUSEPORT) setting = &socket.reuse_port;
+  else if (level == SOL_SOCKET && optname == SO_DONTROUTE) setting = &socket.dont_route;
+  else if (level == SOL_SOCKET && optname == SO_BROADCAST) setting = &socket.broadcast;
   else if (level == SOL_SOCKET && optname == SO_KEEPALIVE) setting = &socket.keep_alive;
+  else if (level == SOL_SOCKET && (optname == SO_RCVBUF || optname == SO_SNDBUF)) {
+    numeric_setting = (optname == SO_RCVBUF) ? &socket.rcvbuf : &socket.sndbuf;
+    minimum = 1;
+    maximum = INT_MAX;
+  }
+  else if (level == SOL_SOCKET && optname == SO_BINDTODEVICE) {
+    if (optlen > 0 && optval) {
+      size_t check_len = std::min<size_t>(optlen, 256);
+      std::string dev(check_len, '\0');
+      if (!guest_read_exact(ptmc_state.pids[ptmc_state.cursor], optval, dev.data(), check_len))
+        return -EFAULT;
+    }
+    return 0;
+  }
   else if (level == SOL_SOCKET && (optname == SO_SNDTIMEO || optname == SO_RCVTIMEO)) {
     if (optlen < sizeof(struct timeval)) return -EINVAL;
     struct timeval tv{};
@@ -1646,6 +1746,28 @@ int emu_setsockopt(int sockfd, int level, int optname, const void *optval,
       return -EFAULT;
     if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000) return -EDOM;
     return 0;
+  }
+  else if (level == IPPROTO_IP && socket.domain == AF_INET) {
+    if (optlen < sizeof(int)) return -EINVAL;
+    int value = 0;
+    if (!guest_read_exact(ptmc_state.pids[ptmc_state.cursor], optval, &value, sizeof(value)))
+      return -EFAULT;
+    switch (optname) {
+      case IP_TTL:
+        if (value == -1) { socket.ip_ttl = 64; return 0; }
+        if (value < 1 || value > 255) return -EINVAL;
+        socket.ip_ttl = value;
+        return 0;
+      case IP_TOS:
+        socket.ip_tos = value & 0xff;
+        return 0;
+      case IP_MINTTL:
+        if (value < 0 || value > 255) return -EINVAL;
+        socket.ip_minttl = value;
+        return 0;
+      default:
+        throw std::runtime_error("Unsupported setsockopt IPPROTO_IP option");
+    }
   }
   else if (level == IPPROTO_TCP && optname == TCP_NODELAY && socket.type == SOCK_STREAM)
     setting = &socket.no_delay;
@@ -1664,7 +1786,7 @@ int emu_setsockopt(int sockfd, int level, int optname, const void *optval,
   // These tunings are saved and queryable. The network profile has no TIME_WAIT,
   // Nagle delays, or keepalive timers; they do not enable endpoint aliasing.
   if (numeric_setting) {
-    if (value < 1 || value > maximum) return -EINVAL;
+    if (value < minimum || value > maximum) return -EINVAL;
     *numeric_setting = value;
   } else *setting = value != 0;
   return 0;
@@ -1691,8 +1813,21 @@ int emu_getsockopt(int sockfd, int level, int optname, void *optval,
       default: throw std::runtime_error("Unsupported getsockopt option");
     }
   }
+  else if (level == IPPROTO_IP && sock->domain == AF_INET) {
+    switch (optname) {
+      case IP_TTL: value = sock->ip_ttl; break;
+      case IP_TOS: value = sock->ip_tos; break;
+      case IP_MINTTL: value = sock->ip_minttl; break;
+      default: throw std::runtime_error("Unsupported getsockopt IPPROTO_IP option");
+    }
+  }
   else if (level == SOL_SOCKET) switch (optname) {
     case SO_REUSEADDR: value = sock->reuse_address; break;
+    case SO_REUSEPORT: value = sock->reuse_port; break;
+    case SO_DONTROUTE: value = sock->dont_route; break;
+    case SO_BROADCAST: value = sock->broadcast; break;
+    case SO_RCVBUF: value = sock->rcvbuf; break;
+    case SO_SNDBUF: value = sock->sndbuf; break;
     case SO_KEEPALIVE: value = sock->keep_alive; break;
     case SO_ACCEPTCONN: value = sock->listening; break;
     case SO_TYPE: value = sock->type; break;

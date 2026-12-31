@@ -16,10 +16,14 @@
 #include "search/search_config.h"
 #include "proc_status.h"
 #include <linux/audit.h>
+#include <chrono>
 #include <climits>
+#include <cstdio>
 #include <stdexcept>
 #include <sys/ptrace.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #define PTRACE_TRAP_SIG (SIGTRAP | 0x80)
 #define CKPT_YES 1
@@ -57,6 +61,66 @@ bool ExecutionEngine::handle_signal(pid_t pid, int wstatus)
     }
 
     return true;
+}
+
+// Wait for tracee to reach next syscall entry (or signal). When StepTimeoutMs > 0,
+// detects pure user-space infinite loops / spins, stops the tracee with SIGSTOP,
+// records dstatus_hung(), and returns false so do_single_syscall() stops cleanly.
+static bool wait_for_user_syscall_entry(pid_t pid, int& wstatus)
+{
+    const int64_t timeout_ms = detsim::search::search_config().step_timeout_ms;
+    if (timeout_ms <= 0) {
+        waitpid(pid, &wstatus, 0);
+        return true;
+    }
+
+    // Fast path: most normal user segments reach a syscall within microseconds.
+    for (int spin = 0; spin < 64; ++spin) {
+        const pid_t r = waitpid(pid, &wstatus, WNOHANG);
+        if (r == pid) return true;
+        if (r < 0 && errno != EINTR) {
+            waitpid(pid, &wstatus, 0);
+            return true;
+        }
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        const pid_t r = waitpid(pid, &wstatus, WNOHANG);
+        if (r == pid) return true;
+        if (r < 0 && errno != EINTR) {
+            waitpid(pid, &wstatus, 0);
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        usleep(1000);
+    }
+
+    // Timeout reached: stop the spinning tracee and record its RIP.
+    if (syscall(SYS_tgkill, pid, pid, SIGSTOP) < 0)
+        kill(pid, SIGSTOP);
+    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+
+    if (WIFSTOPPED(wstatus) && WSTOPSIG(wstatus) == PTRACE_TRAP_SIG) {
+        // Tracee entered a syscall just as SIGSTOP raced; proceed normally.
+        return true;
+    }
+
+    user_regs_struct regs{};
+    if (WIFSTOPPED(wstatus)) {
+        ptrace(PTRACE_GETREGS, pid, nullptr, &regs);
+    }
+    fprintf(stderr,
+            "[watchdog] Guest spin/infinite loop detected on node %d "
+            "(pid=%d, rip=0x%llx) after %lld ms without syscall\n",
+            ptmc_state.cursor, static_cast<int>(pid),
+            static_cast<unsigned long long>(regs.rip),
+            static_cast<long long>(timeout_ms));
+    detsim::resident::invalidate(pid);
+    if (ptmc_state.cursor >= 0 && ptmc_state.cursor < NP)
+        ptmc_state.status[ptmc_state.cursor] = dstatus_hung();
+    return false;
 }
 
 int ExecutionEngine::do_single_syscall(pid_t pid, syscall_info& info,
@@ -106,7 +170,9 @@ int ExecutionEngine::do_single_syscall(pid_t pid, syscall_info& info,
         detsim::resident::ProtectedResume user_instructions;
         ptrace_right(PTRACE_SYSCALL, pid, NULL, NULL);
     }
-    waitpid(pid, &wstatus, 0);
+    if (!wait_for_user_syscall_entry(pid, wstatus)) {
+        return CKPT_STOP;
+    }
 
     // Handle signals
     if (WIFSTOPPED(wstatus) && WSTOPSIG(wstatus) != PTRACE_TRAP_SIG) {

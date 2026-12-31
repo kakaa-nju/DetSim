@@ -118,10 +118,16 @@ void configure_search_config(const nlohmann::json& root_cfg) {
         std::numeric_limits<int>::max()));
   }
 
+  if (root_cfg.contains("StepTimeoutMs")) {
+    next.step_timeout_ms = json_int_in_range(
+        root_cfg.at("StepTimeoutMs"), "StepTimeoutMs", 0,
+        std::numeric_limits<int64_t>::max());
+  }
+
   if (root_cfg.contains("Search")) {
     const auto& s = root_cfg.at("Search");
     check_allowed_keys(s, "Search",
-                       {"por", "macro_step", "macro_step_limit", "symmetry"});
+                       {"por", "macro_step", "macro_step_limit", "symmetry", "step_timeout_ms"});
     if (s.contains("por"))
       next.por = parse_por_mode(json_string(s.at("por"), "Search.por"),
                                 "Search.por");
@@ -133,6 +139,10 @@ void configure_search_config(const nlohmann::json& root_cfg) {
           std::numeric_limits<int>::max()));
     if (s.contains("symmetry"))
       next.symmetry = json_bool(s.at("symmetry"), "Search.symmetry");
+    if (s.contains("step_timeout_ms"))
+      next.step_timeout_ms = json_int_in_range(
+          s.at("step_timeout_ms"), "Search.step_timeout_ms", 0,
+          std::numeric_limits<int64_t>::max());
   }
 
   if (root_cfg.contains("Multithread")) {
@@ -200,13 +210,15 @@ void configure_search_config(const nlohmann::json& root_cfg) {
   if (root_cfg.contains("NetworkFault")) {
     const auto& nf = root_cfg.at("NetworkFault");
     check_allowed_keys(nf, "NetworkFault",
-                       {"enabled", "symmetric", "allow_heal", "nodes", "max_partitions"});
+                       {"enabled", "symmetric", "allow_heal", "tcp_write_eagain", "nodes", "max_partitions"});
     if (nf.contains("enabled"))
       next.net_fault.enabled = json_bool(nf.at("enabled"), "NetworkFault.enabled");
     if (nf.contains("symmetric"))
       next.net_fault.symmetric = json_bool(nf.at("symmetric"), "NetworkFault.symmetric");
     if (nf.contains("allow_heal"))
       next.net_fault.allow_heal = json_bool(nf.at("allow_heal"), "NetworkFault.allow_heal");
+    if (nf.contains("tcp_write_eagain"))
+      next.net_fault.tcp_write_eagain = json_bool(nf.at("tcp_write_eagain"), "NetworkFault.tcp_write_eagain");
     if (nf.contains("nodes")) {
       const auto& arr = nf.at("nodes");
       if (!arr.is_array())
@@ -259,6 +271,13 @@ void configure_search_config(const nlohmann::json& root_cfg) {
     next.thread_stack_kb = static_cast<int>(parse_env_int(
         "DETSIM_THREAD_STACK_KB", v, 0, std::numeric_limits<int>::max()));
   }
+  if (const char* v = std::getenv("DETSIM_STEP_TIMEOUT_MS"); v && *v) {
+    next.step_timeout_ms = parse_env_int(
+        "DETSIM_STEP_TIMEOUT_MS", v, 0, std::numeric_limits<int64_t>::max());
+  }
+  if (const char* v = std::getenv("DETSIM_TCP_WRITE_EAGAIN"); v && *v) {
+    next.net_fault.tcp_write_eagain = parse_env_bool("DETSIM_TCP_WRITE_EAGAIN", v);
+  }
 
   g_config = std::move(next);
 }
@@ -276,6 +295,7 @@ std::string search_config_identity() {
       {"idle_suppress", g_config.idle_suppress},
       {"idle_poll_threshold_ms", g_config.idle_poll_threshold_ms},
       {"thread_stack_kb", g_config.thread_stack_kb},
+      {"step_timeout_ms", g_config.step_timeout_ms},
       {"crash",
        {{"enabled", g_config.crash.enabled},
         {"clean", g_config.crash.clean},
@@ -287,6 +307,7 @@ std::string search_config_identity() {
        {{"enabled", g_config.net_fault.enabled},
         {"symmetric", g_config.net_fault.symmetric},
         {"allow_heal", g_config.net_fault.allow_heal},
+        {"tcp_write_eagain", g_config.net_fault.tcp_write_eagain},
         {"nodes", g_config.net_fault.nodes},
         {"max_partitions", g_config.net_fault.max_partitions}}}};
   return id.dump();

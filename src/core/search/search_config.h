@@ -24,6 +24,7 @@ struct NetworkFaultConfig {
   bool enabled = false;
   bool symmetric = true;
   bool allow_heal = true;
+  bool tcp_write_eagain = false;
   std::vector<int> nodes;
   uint32_t max_partitions = 1;
 };
@@ -40,6 +41,7 @@ struct SearchConfig {
   bool idle_suppress = false;
   int64_t idle_poll_threshold_ms = 100;
   int thread_stack_kb = 0; // 0 = disabled
+  int64_t step_timeout_ms = 0; // 0 = disabled; >0 enables guest spin/hang watchdog
   CrashConfig crash;
   NetworkFaultConfig net_fault;
 };

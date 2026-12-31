@@ -236,6 +236,14 @@ emu_context current_emu_context() {
 
 long emu_prctl(const emu_context& ctx, const syscall_info& info) {
     const uint32_t option=info.args[0];
+    if(option==PR_SET_THP_DISABLE) {
+        if(info.args[2] || info.args[3] || info.args[4]) return -EINVAL;
+        return 0;
+    }
+    if(option==PR_GET_THP_DISABLE) {
+        if(info.args[1] || info.args[2] || info.args[3] || info.args[4]) return -EINVAL;
+        return 0;
+    }
     if(option!=PR_CAPBSET_READ && option!=PR_SET_NAME && option!=PR_GET_NAME)
         throw std::runtime_error("Unsupported modeled prctl option");
     if(option==PR_CAPBSET_READ) {
